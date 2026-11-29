@@ -313,6 +313,9 @@ public:
     REFERENCE_TIME m_runStart = 0;
     REFERENCE_TIME m_llLastRt = 0;
     bool m_llHaveLast = false;
+    LONGLONG m_llCatchAt = 0;             // 1.2.0: last catch-up drop (QPC), 0 none
+    unsigned long long m_llCatchUps = 0;  // 1.2.0: catch-up drops this session
+    int m_llLateRun = 0;                  // 1.2.0: frames in a row that waited over half a frame
     void SetRunClock(IReferenceClock* c, REFERENCE_TIME t)
     {
         std::lock_guard<std::mutex> l(m_clkMx);
@@ -1232,17 +1235,39 @@ void CDeckLinkOutputPin::ForwardLoop()
         else if (quit) { m_st.Unlock(); break; }
         m_st.Unlock();
         if (s) {
+            bool drop = false;
             if (active) {
                 // 1.1.0: stamp the hand-off to the renderer
                 CComQIPtr<IMediaSideData> sdT(s);
                 const BYTE* tp = nullptr; size_t tn = 0;
                 if (sdT && SUCCEEDED(sdT->GetSideData(kIID_CgTiming, &tp, &tn)) && tp && tn == sizeof(CgTiming)) {
                     CgTiming t; memcpy(&t, tp, sizeof(t));
-                    LARGE_INTEGER q; QueryPerformanceCounter(&q); t.deliver = q.QuadPart;
+                    LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); t.deliver = q.QuadPart;
                     sdT->SetSideData(kIID_CgTiming, (const BYTE*)&t, sizeof(t));
+                    // 1.2.0: Low latency catch-up. A frame that waited here more than half a frame
+                    // means the renderer is a whole frame behind, and that could hold for good. When
+                    // every frame has waited that long for a second in a row, this one frame is
+                    // dropped so it catches up; at most once every 3 s.
+                    if (LowLatencyOn() && f.QuadPart > 0 && t.enqueue > 0) {
+                        m_st.Lock();
+                        const LONG fn = m_st.fpsNum, fd = m_st.fpsDen;
+                        m_st.Unlock();
+                        const double frameS = (fn > 0 && fd > 0) ? (double)fd / (double)fn : 0.04;
+                        const double waitedS = (double)(q.QuadPart - t.enqueue) / (double)f.QuadPart;
+                        const int kHold = (int)(1.0 / frameS + 0.5);
+                        if (waitedS > frameS * 0.5) ++m_llLateRun; else m_llLateRun = 0;
+                        if (m_llLateRun >= kHold && (m_llCatchAt == 0 || q.QuadPart - m_llCatchAt > 3 * f.QuadPart)) {
+                            m_llCatchAt = q.QuadPart;
+                            m_llLateRun = 0;
+                            drop = true;
+                            ++m_llCatchUps;
+                            StateLog(&m_st, "[DECKLINK][src] low latency: renderer a frame behind for %d frames (last waited %.1f ms), one frame dropped to catch up (%llu so far)",
+                                     kHold, waitedS * 1000.0, (unsigned long long)m_llCatchUps);
+                        }
+                    }
                 }
             }
-            if (active) Deliver(s);             // may block on the renderer — never the card
+            if (active && !drop) Deliver(s);    // may block on the renderer — never the card
             s->Release();
         }
     }
