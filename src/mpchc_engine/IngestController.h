@@ -85,6 +85,7 @@ private:
     std::mutex              mtx_;
     std::condition_variable cv_;
     bool                    haveFact_ = false;
+    std::string             lastKey_;   // the format of the last Launch/Reload (FormatKey)
     DeckLinkMonitor::SignalFact fact_{};
 
     DecisionSink sink_;
