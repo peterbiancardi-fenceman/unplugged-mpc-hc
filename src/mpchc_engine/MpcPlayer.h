@@ -486,6 +486,9 @@ public:
     HRESULT SetAudioTrack(int posIndex);
     HRESULT SetSubtitleTrack(int posIndex);
     HRESULT SetSubtitlesEnabled(bool);
+    // ClipGuard 1.4.0: a separate subtitle file (SRT / ASS / SSA / VTT, e.g. the one
+    // Plex keeps next to the film), shown in place of the file's own tracks. Empty: none.
+    HRESULT SetExternalSubtitle(const std::wstring& path);
     HRESULT GetSubtitlesEnabled(bool&) const;
 
     // ISubtitleHost — the three members CTextPassThruFilter calls on its owner. In
@@ -878,6 +881,7 @@ private:
     };
     std::vector<SubEntry> subs_;
     int curSub_ = -1;                    // index into subs_, -1 = off
+    CComPtr<ISubStream> extSub_;         // ClipGuard 1.4.0: the loaded separate file (wins over subs_)
     int pendingSubTrack_ = -1;           // applied at connect, like pendingAudioTrack_
     bool subsOn_ = true;
     void ApplySubtitleProvider();        // (re)hands the current provider to subAP_

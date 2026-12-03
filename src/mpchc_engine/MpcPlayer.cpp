@@ -4,6 +4,7 @@
 // compiled into the engine unmodified except for the ISubtitleHost indirection — so
 // embedded subtitles decode and render exactly as they do in mpc-hc.exe.
 #include "../mpc-hc/TextPassThruFilter.h"
+#include "../Subtitles/RTS.h"          // ClipGuard 1.4.0: separate subtitle files
 #include "../DSUtil/NullRenderers.h"
 #include "../filters/renderer/VideoRenderers/MPCVRAllocatorPresenter.h"
 
@@ -607,6 +608,9 @@ HRESULT MpcPlayer::Open(std::wstring_view source)
     const bool resumeSameSource = !fresh && !source.empty() && snapshot_.source == source
                                && snapshot_.duration > 0 && snapshot_.position > 0;
     const LONGLONG resumePos = resumeSameSource ? (LONGLONG)snapshot_.position : 0;
+    // ClipGuard 1.4.0: a separate subtitle file belongs to its film: kept when the same
+    // source opens again (track changes), dropped for a different one.
+    if (snapshot_.source != source) extSub_.Release();
     if (!resumeSameSource) {
         pendingAudioTrack_ = -1;   // a new file starts from its own default stream
         pendingSubTrack_ = -1;     // ...and its own default (or Off) subtitles
@@ -5787,7 +5791,10 @@ void MpcPlayer::ApplySubtitleProvider()
     // selected - indexing it by track number was the bug that made every switch after
     // the first silently clear the provider.
     CComPtr<ISubPicProvider> prov;
-    if (subsOn_ && curSub_ >= 0 && !subs_.empty()) {
+    if (subsOn_ && extSub_) {
+        // ClipGuard 1.4.0: a separate subtitle file, when one is loaded, is what shows.
+        prov = CComQIPtr<ISubPicProvider>(extSub_);
+    } else if (subsOn_ && curSub_ >= 0 && !subs_.empty()) {
         prov = CComQIPtr<ISubPicProvider>(subs_[0].stream);
     }
     subAP_->SetSubPicProvider(prov);
@@ -5795,8 +5802,40 @@ void MpcPlayer::ApplySubtitleProvider()
     // WHICH of subsOn_/curSub_/subs_ vetoed the attach, and on 2026-10-26 that
     // ambiguity cost a wrong diagnosis (it was curSub_, wiped by the re-open's
     // teardown, while the splice itself had succeeded).
-    Log("[SUBS] subpic provider %s (subsOn=%d curSub=%d subs=%d)",
-        prov ? "attached" : "cleared", subsOn_ ? 1 : 0, curSub_, (int)subs_.size());
+    Log("[SUBS] subpic provider %s (subsOn=%d curSub=%d subs=%d ext=%d)",
+        prov ? "attached" : "cleared", subsOn_ ? 1 : 0, curSub_, (int)subs_.size(), extSub_ ? 1 : 0);
+}
+
+// ClipGuard 1.4.0: load a separate subtitle file the way CMainFrame::LoadSubtitle does
+// for text formats (MainFrm.cpp: CRenderedTextSubtitle::Open with DEFAULT_CHARSET), and
+// hand it to the presenter. Live: nothing in the graph changes, so no re-open. It stays
+// across the engine's own re-opens of the same film (track changes) and is dropped when
+// a different film opens.
+HRESULT MpcPlayer::SetExternalSubtitle(const std::wstring& path)
+{
+    if (path.empty()) {
+        extSub_.Release();
+        ApplySubtitleProvider();
+        Log("[SUBS] separate subtitle file removed");
+        return S_OK;
+    }
+    CComQIPtr<ISubStream> loaded;
+    {
+        CAutoPtr<CRenderedTextSubtitle> pRTS(DEBUG_NEW CRenderedTextSubtitle(&subLock_));
+        if (pRTS && pRTS->Open(CString(path.c_str()), DEFAULT_CHARSET, _T(""), _T("")) && pRTS->GetStreamCount() > 0) {
+            loaded = pRTS.Detach();
+        }
+    }
+    const CStringA shown(path.c_str());
+    if (!loaded) {
+        Log("[SUBS] separate subtitle file could not be read: %s", (const char*)shown);
+        return E_FAIL;
+    }
+    extSub_ = loaded;
+    subsOn_ = true;
+    ApplySubtitleProvider();
+    Log("[SUBS] separate subtitle file loaded: %s", (const char*)shown);
+    return S_OK;
 }
 
 // Rebuild the cached audio fragment the UI polls. Called on graph-safe threads only

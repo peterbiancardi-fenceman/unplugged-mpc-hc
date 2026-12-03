@@ -721,6 +721,19 @@ __declspec(dllexport) int s3_cmd(const char* jsonUtf8)
         const std::string on = JsonField(s, "on");
         return (int)g_player()->SetSubtitlesEnabled(on.empty() ? 1 : atoi(on.c_str()) != 0);
     }
+    if (a == "subfile") {
+        // ClipGuard 1.4.0: {"a":"subfile","path":"C:\\...\\x.srt"} shows a separate
+        // subtitle file (SRT / ASS / SSA / VTT) in place of the film's own tracks;
+        // an empty path takes it away.
+        const std::string path = JsonField(s, "path");
+        std::wstring wpath;
+        if (!path.empty()) {
+            const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), (int)path.size(), nullptr, 0);
+            wpath.resize((size_t)(n > 0 ? n : 0));
+            if (n > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), (int)path.size(), &wpath[0], n);
+        }
+        return (int)g_player()->SetExternalSubtitle(wpath);
+    }
     if (a == "subtrack") {
         // {"a":"subtrack","index":N} — select the Nth subtitle stream, or -1 to clear.
         // Same shape as "track": the engine enables it on the splitter AND hands the
