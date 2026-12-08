@@ -29,13 +29,14 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 
 struct CgCaptureAudioShm {          // written by ClipGuard Media Player (ClipGuardPlex.cs)
     volatile LONG magic;            // 'CGA1'
     volatile LONG version;          // 1
     volatile LONG enabled;          // 1 = play the card's audio
-    volatile LONG lookAhead;        // frames the picture is held back (0, 2, 4, 6, 12)
-    volatile LONG trimMs;           // Game audio delay (Settings), -500..500
+    volatile LONG lookAhead;        // frames the picture is held back (0 .. 24; used only without the renderer's figures)
+    volatile LONG trimMs;           // 2.194.0: the files' lip sync (+ RIFE's), ms
     // 2.70.0: written back here, for the player's Info card
     volatile LONG state;            // 0 off, 1 PCM playing, 2 bitstream (muted), 3 no sound on the card
     volatile LONG active;           // channels carrying sound in the last second
@@ -51,6 +52,8 @@ public:
         Stop();
         if (m_shm) UnmapViewOfFile((LPCVOID)m_shm);
         if (m_map) CloseHandle(m_map);
+        if (m_lz) UnmapViewOfFile((LPCVOID)m_lz);
+        if (m_lzMap) CloseHandle(m_lzMap);
         DeleteCriticalSection(&m_cs);
     }
 
@@ -73,6 +76,8 @@ public:
         m_cap = 48000 * 4;                       // 4 s ring, 8 channels
         m_ring.assign((size_t)m_cap * 8, 0);
         m_r = m_w = 0;
+        m_primed = false; m_frac = 0.0; m_avg = 0.0; m_ratio = 1.0; m_underruns = m_resyncs = 0; m_statTick = 0; m_offSince = 0; m_lastTarget = 0; m_settleRef = 0; m_settleSince = 0; m_startedAt = GetTickCount64(); m_rendOk = false;
+        if (m_fir.empty()) BuildFir();
         m_startTick = GetTickCount64();
         m_muteUntil = 0;
         m_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -152,6 +157,17 @@ private:
     std::vector<int32_t> m_ring;
     LONG m_cap = 0;
     ULONGLONG m_r = 0, m_w = 0;               // frames read / written (fill = w - r)
+    // 2.193.0: adaptive resampling (card clock -> device clock)
+    static const int kHalf = 16, kTaps = 32, kPhases = 256;
+    std::vector<float> m_fir;                 // (kPhases + 1) x kTaps windowed-sinc table
+    bool m_primed = false;
+    double m_frac = 0.0, m_avg = 0.0, m_ratio = 1.0;
+    unsigned m_underruns = 0, m_resyncs = 0;
+    ULONGLONG m_offSince = 0;                // 2.194.0: since when the queue has been far off the target
+    LONG m_lastTarget = 0;
+    LONG m_settleRef = 0; ULONGLONG m_settleSince = 0, m_startedAt = 0;   // 2.195.0: start once the delay has settled
+    bool m_rendOk = false;
+    ULONGLONG m_statTick = 0;
     ULONGLONG m_startTick = 0, m_muteUntil = 0;
     bool m_wasMuted = true;
     LONG m_logBitstream = 0, m_logPcm = 0;
@@ -178,15 +194,40 @@ private:
         if (m_logFn) m_logFn(m_logCtx, buf); else OutputDebugStringA(buf);
     }
 
+    // 2.194.0: the renderer's block (Local\ClipGuard_laser_v1): [0] magic, [6] the picture's hold (look-ahead) in ms,
+    // [16] the capture-to-screen time in this PC in ms (-1 when not capturing), [17] its tick.
+    HANDLE m_lzMap = nullptr;
+    const volatile LONG* m_lz = nullptr;
+    bool RendererDelay(double& ms) {
+        if (!m_lz) {
+            if (!m_lzMap) m_lzMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\ClipGuard_laser_v1");
+            if (!m_lzMap) return false;
+            m_lz = (const volatile LONG*)MapViewOfFile(m_lzMap, FILE_MAP_READ, 0, 0, 128);
+            if (!m_lz) { CloseHandle(m_lzMap); m_lzMap = nullptr; return false; }
+        }
+        if (m_lz[0] != 0x4C415352) return false;
+        const LONG lat = m_lz[16], hold = m_lz[6];
+        const DWORD age = GetTickCount() - (DWORD)m_lz[17];
+        if (lat < 0 || lat > 1000 || hold < 0 || hold > 2000 || age > 1500) return false;
+        ms = (double)lat + (double)hold;
+        return true;
+    }
+
+    // The sound's delay: the picture's whole time in this PC (the renderer's capture-to-screen time plus its
+    // look-ahead hold), plus the lip sync from the player (trimMs: the same lip sync as files, plus RIFE's).
+    // Without the renderer's figures: the look-ahead frames.
     LONG TargetFrames() {
         LONG la = 0, trim = 0;
         if (m_shm && m_shm->magic == 0x31414743) { la = m_shm->lookAhead; trim = m_shm->trimMs; }
         if (la < 0 || la > 24) la = 0;
         if (trim < -1000 || trim > 1000) trim = 0;
         const double fps = (double)m_fpsNum / (double)(m_fpsDen > 0 ? m_fpsDen : 1);
-        double ms = (fps > 1.0 ? la * 1000.0 / fps : 0.0) + trim;
-        if (ms < 50.0) ms = 50.0;              // floor: room for the card's packet cadence
-        if (ms > 3000.0) ms = 3000.0;
+        double pic = 0.0;
+        m_rendOk = RendererDelay(pic);
+        if (!m_rendOk) pic = fps > 1.0 ? la * 1000.0 / fps : 0.0;
+        double ms = pic + trim;
+        if (ms < 80.0) ms = 80.0;              // floor: room for the card's packet cadence (one video frame of sound per packet)
+        if (ms > 3500.0) ms = 3500.0;
         return (LONG)(ms * 48.0);
     }
 
@@ -228,25 +269,127 @@ private:
         if (mask == 0) { map[0][0] = 0; map[0][1] = -1; if (outCh > 1) { map[1][0] = 1; map[1][1] = -1; } }
     }
 
-    // Takes n frames for the device (or silence), keeping the queue at the target delay.
+    static double I0(double x) {
+        double sum = 1.0, t = 1.0;
+        for (int k = 1; k < 40; k++) { t *= (x / (2.0 * k)) * (x / (2.0 * k)); sum += t; if (t < 1e-12 * sum) break; }
+        return sum;
+    }
+
+    // Windowed sinc (Kaiser, beta 9, cutoff 21.6 kHz): for phase p (fraction p / kPhases), tap k plays ring frame r + k - 15.
+    void BuildFir() {
+        m_fir.assign((size_t)(kPhases + 1) * kTaps, 0.0f);
+        const double pi = 3.14159265358979323846, fc = 0.9, beta = 9.0, i0b = I0(beta);
+        for (int p = 0; p <= kPhases; p++) {
+            const double f = (double)p / kPhases;
+            double h[kTaps], sum = 0.0;
+            for (int k = 0; k < kTaps; k++) {
+                const double d = (double)(k - (kHalf - 1)) - f;            // distance from the output point, in frames
+                const double x = pi * fc * d;
+                const double sinc = fabs(d) < 1e-9 ? 1.0 : sin(x) / x;
+                const double w = d / kHalf, win = fabs(w) >= 1.0 ? 0.0 : I0(beta * sqrt(1.0 - w * w)) / i0b;
+                h[k] = fc * sinc * win; sum += h[k];
+            }
+            for (int k = 0; k < kTaps; k++) m_fir[(size_t)p * kTaps + k] = (float)(h[k] / sum);   // unity gain
+        }
+    }
+
+    // Takes n frames for the device. The card and the device run on different clocks, so the read speed is adjusted by
+    // a tiny fraction (at most 0.1%, inaudible) to hold the queue at the target delay; the sound is resampled, never cut.
+    // The card delivers one video frame of sound per packet (about 42 ms at 24p), so the queue is averaged over seconds.
     void Take(int32_t* tmp, UINT32 n) {
         const LONG target = TargetFrames();
-        const LONG tol = 960;                    // 20 ms
+        const ULONGLONG now = GetTickCount64();
+        int ev = 0;
+        double ppm = 0.0, avgMs = 0.0;
+        unsigned und = 0, rs = 0;
+        bool stat = false;
         EnterCriticalSection(&m_cs);
-        ULONGLONG fill = m_w - m_r;
-        if ((LONGLONG)fill > (LONGLONG)target + tol) { m_r = m_w - (ULONGLONG)target; fill = target; }
-        if ((LONGLONG)fill < (LONGLONG)target - tol || fill < n) {
-            memset(tmp, 0, (size_t)n * 8 * sizeof(int32_t));   // build up to the delay (or wait for the card)
-        } else {
-            for (UINT32 i = 0; i < n; i++) memcpy(tmp + (size_t)i * 8, &m_ring[(size_t)((m_r + i) % m_cap) * 8], 8 * sizeof(int32_t));
-            m_r += n;
+        LONGLONG fill = (LONGLONG)(m_w - m_r);
+        const LONGLONG need = (LONGLONG)(n * 1.002) + kHalf + 2;
+        if (m_primed && fill < need) { m_primed = false; m_underruns++; ev = 1; }   // the card stopped or fell behind
+        // 2.194.0: resampling only follows the clocks' slow drift. A large offset (a burst from the card after it
+        // starts, a look-ahead or lip sync change) is put right at once: the averaged queue more than 40 ms off the
+        // target for 1 s (or a target change of over 40 ms) -> late: skip ahead to the target; early: silence until
+        // the queue has built up to it.
+        if (m_primed) {
+            const double off = m_avg - (double)target;
+            const bool moved = m_lastTarget != 0 && (target - m_lastTarget > 1920 || m_lastTarget - target > 1920);
+            bool fix = moved;
+            if (!moved) {
+                if (off <= 1920.0 && off >= -1920.0) m_offSince = 0;
+                else if (m_offSince == 0) m_offSince = now;
+                else if (now - m_offSince >= 1000) fix = true;
+            }
+            if (fix) {
+                m_offSince = 0; m_resyncs++;
+                if (fill > (LONGLONG)target) { m_r = m_w - (ULONGLONG)target; m_frac = 0.0; m_avg = target; fill = target; ev = 2; }
+                else { m_primed = false; ev = 3; }
+            }
         }
-        if (m_shm && GetTickCount64() - m_lastPush > 1500 && m_shm->state != 3) { Pub(&m_shm->state, 3); Pub(&m_shm->active, 0); }
+        m_lastTarget = target;
+        // 2.195.0: the first start waits until the delay has settled: the renderer's figures there and the target
+        // steady (within 10 ms) for 1.5 s, so the sound starts once at the right delay instead of skipping while the
+        // renderer's look-ahead and its capture-to-screen time settle. Without the renderer's figures: after 5 s.
+        bool settled = true;
+        if (!m_primed && m_resyncs == 0 && m_underruns == 0) {
+            if (m_settleSince == 0 || target - m_settleRef > 480 || m_settleRef - target > 480) { m_settleRef = target; m_settleSince = now; }
+            settled = (m_rendOk && now - m_settleSince >= 1500) || now - m_startedAt >= 5000;
+        }
+        if (!m_primed && settled && fill >= (LONGLONG)target && fill >= need) {  // start (or restart) at the target delay
+            m_r = m_w - (ULONGLONG)target; m_frac = 0.0; m_avg = target; m_ratio = 1.0; fill = target; m_primed = true;
+            if (ev == 0) ev = 4;
+        }
+        if (!m_primed) {
+            memset(tmp, 0, (size_t)n * 8 * sizeof(int32_t));
+        } else {
+            const double a = (double)n / (48000.0 * 2.0);                         // 2 s average
+            m_avg += ((double)fill - m_avg) * a;
+            double r = 1.0 + 0.02 * (m_avg - (double)target) / 48000.0;           // 10 ms off -> 200 ppm
+            if (r > 1.001) r = 1.001; else if (r < 0.999) r = 0.999;
+            m_ratio = r;
+            for (UINT32 i = 0; i < n; i++) {
+                const double ph = m_frac * kPhases;
+                const int p = (int)ph;
+                const float t = (float)(ph - p);
+                const float* h0 = &m_fir[(size_t)p * kTaps];
+                const float* h1 = h0 + kTaps;
+                double acc[8] = {};
+                const ULONGLONG base = m_r - (kHalf - 1);
+                for (int k = 0; k < kTaps; k++) {
+                    const double h = h0[k] + (h1[k] - h0[k]) * t;
+                    const int32_t* s = &m_ring[(size_t)((base + k) % m_cap) * 8];
+                    for (int c = 0; c < 8; c++) acc[c] += h * s[c];
+                }
+                int32_t* d = tmp + (size_t)i * 8;
+                for (int c = 0; c < 8; c++) {
+                    double v = acc[c];
+                    if (v > 2147483647.0) v = 2147483647.0; else if (v < -2147483648.0) v = -2147483648.0;
+                    d[c] = (int32_t)lrint(v);
+                }
+                m_frac += m_ratio;
+                const double whole = floor(m_frac);
+                m_r += (ULONGLONG)whole;
+                m_frac -= whole;
+            }
+        }
+        if (m_statTick == 0) m_statTick = now;
+        if (m_primed && now - m_statTick >= 60000) {
+            m_statTick = now; stat = true;
+            ppm = (m_ratio - 1.0) * 1e6; avgMs = m_avg / 48.0;
+        }
+        und = m_underruns; rs = m_resyncs;
+        if (m_shm && now - m_lastPush > 1500 && m_shm->state != 3) { Pub(&m_shm->state, 3); Pub(&m_shm->active, 0); }
         const LONG lb = m_logBitstream, lp = m_logPcm;
         m_logBitstream = m_logPcm = 0;
         LeaveCriticalSection(&m_cs);
         if (lb) Log("[CAPTURE AUDIO] bitstream (Dolby / DTS) on the card: muted (only PCM is played)");
         if (lp) Log("[CAPTURE AUDIO] PCM again: playing");
+        if (ev == 1 && und <= 20) Log("[CAPTURE AUDIO] ran out of sound from the card (%u so far); silence until the delay builds up again", und);
+        if (ev == 4) Log("[CAPTURE AUDIO] sound starts at the delay %.0f ms (%s)", target / 48.0, m_rendOk ? "picture's time from the renderer + lip sync" : "look-ahead + lip sync; no figures from the renderer");
+        if (ev == 2 && rs <= 20) Log("[CAPTURE AUDIO] sound more than 40 ms late: jumped to the target delay %.0f ms (%u so far)", target / 48.0, rs);
+        if (ev == 3 && rs <= 20) Log("[CAPTURE AUDIO] sound more than 40 ms early: building up to the target delay %.0f ms (%u so far)", target / 48.0, rs);
+        if (stat) Log("[CAPTURE AUDIO] clock: speed %+.0f ppm, queue %.0f ms (target %.0f ms), ran out %u, jumps %u",
+                      ppm, avgMs, target / 48.0, und, rs);
     }
 
     void RenderLoop() {
