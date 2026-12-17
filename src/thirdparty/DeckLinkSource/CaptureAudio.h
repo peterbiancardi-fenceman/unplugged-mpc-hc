@@ -35,7 +35,7 @@ struct CgCaptureAudioShm {          // written by ClipGuard Media Player (ClipGu
     volatile LONG magic;            // 'CGA1'
     volatile LONG version;          // 1
     volatile LONG enabled;          // 1 = play the card's audio
-    volatile LONG lookAhead;        // frames the picture is held back (0 .. 24; used only without the renderer's figures)
+    volatile LONG lookAhead;        // frames the picture is held back (0 .. 48 since 1.16.2; used only without the renderer's figures)
     volatile LONG trimMs;           // 2.194.0: the files' lip sync (+ RIFE's), ms
     // 2.70.0: written back here, for the player's Info card
     volatile LONG state;            // 0 off, 1 PCM playing, 2 bitstream (muted), 3 no sound on the card
@@ -208,7 +208,7 @@ private:
         if (m_lz[0] != 0x4C415352) return false;
         const LONG lat = m_lz[16], hold = m_lz[6];
         const DWORD age = GetTickCount() - (DWORD)m_lz[17];
-        if (lat < 0 || lat > 1000 || hold < 0 || hold > 2000 || age > 1500) return false;
+        if (lat < 0 || lat > 1000 || hold < 0 || hold > 5000 || age > 1500) return false;   // 1.16.2: was 2000 (48 frames at 23.976 fps are 2002 ms)
         ms = (double)lat + (double)hold;
         return true;
     }
@@ -219,7 +219,7 @@ private:
     LONG TargetFrames() {
         LONG la = 0, trim = 0;
         if (m_shm && m_shm->magic == 0x31414743) { la = m_shm->lookAhead; trim = m_shm->trimMs; }
-        if (la < 0 || la > 24) la = 0;
+        if (la < 0 || la > 48) la = 0;   // 1.16.2: was 24 (48 frames counted as 0: the sound at the 80 ms floor)
         if (trim < -1000 || trim > 1000) trim = 0;
         const double fps = (double)m_fpsNum / (double)(m_fpsDen > 0 ? m_fpsDen : 1);
         double pic = 0.0;
