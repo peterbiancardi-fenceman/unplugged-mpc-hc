@@ -32,7 +32,15 @@ REFERENCE_TIME g_tSegmentStart = 0;
 
 CRenderersSettings& GetRenderersSettings()
 {
-    static CRenderersSettings s;   // MPC-HC's own defaults; the queue reads nSize et al
+    // MPC-HC's own defaults; the queue reads nSize et al. fontScaleOverride has no default of its own:
+    // MPC-HC sets it to 1.0 in CAppSettings::UpdateRenderersData. Left at 0 every text line has size 0.
+    static CRenderersSettings s = [] {
+        CRenderersSettings d;
+        d.fResetDevice = false;
+        d.subPicVerticalShift = 0;
+        d.fontScaleOverride = 1.0;
+        return d;
+    }();
     return s;
 }
 

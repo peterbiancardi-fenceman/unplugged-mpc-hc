@@ -368,16 +368,22 @@ STDMETHODIMP CDX11SubPicAllocator::ChangeDevice(IUnknown* pDev)
 
 STDMETHODIMP CDX11SubPicAllocator::SetMaxTextureSize(SIZE MaxTextureSize)
 {
-	CAutoLock cAutoLock(this);
+	bool bChanged = false;
+	{
+		CAutoLock cAutoLock(this);
 
-#if DEBUG_OVERRIDE_TEXTURE_SIZE
-    maxTextureSize = CSize(DEBUG_OVERRIDE_TEXTURE_SIZE_WIDTH, DEBUG_OVERRIDE_TEXTURE_SIZE_HEIGHT);
-#endif
+		if (m_maxsize != MaxTextureSize) {
+			ClearCache();
+			m_maxsize = MaxTextureSize;
+			bChanged = true;
+		}
+	}
 
-	if (m_maxsize != MaxTextureSize) {
-		ClearCache();
-		m_maxsize = MaxTextureSize;
-        TRACE(_T("CDX11SubPicAllocator::SetMaxTextureSize %dx%d\n"), m_maxsize.cx, m_maxsize.cy);
+	// ClipGuard: the shared scratch picture has the old size too. Kept, its text can fall outside the new
+	// pictures: CopyTo then copies nothing and a black box is drawn (subtitles started on a 4K window).
+	// Outside the lock above: GetStatic takes the static lock first, then this one.
+	if (bChanged) {
+		FreeStatic();
 	}
 
 	return S_OK;

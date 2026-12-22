@@ -151,10 +151,10 @@ STDMETHODIMP_(SIZE) CSubPicAllocatorPresenterImpl::GetVideoSize(bool bCorrectAR)
     return videoSize;
 }
 
-STDMETHODIMP_(void) CSubPicAllocatorPresenterImpl::SetPosition(RECT w, RECT v)
+bool CSubPicAllocatorPresenterImpl::UpdateSubtitlePosition(const CRect& w, const CRect& v)
 {
     bool bWindowPosChanged = !!(m_windowRect != w);
-    bool bWindowSizeChanged = !!(m_windowRect.Size() != CRect(w).Size());
+    bool bWindowSizeChanged = !!(m_windowRect.Size() != w.Size());
     bool bVideoRectChanged = !!(m_videoRect != v);
 
     m_windowRect = w;
@@ -193,7 +193,14 @@ STDMETHODIMP_(void) CSubPicAllocatorPresenterImpl::SetPosition(RECT w, RECT v)
         }
     }
 
-	if (bWindowPosChanged || bVideoRectChanged || m_bOtherTransform) {
+    return bWindowPosChanged || bVideoRectChanged;
+}
+
+STDMETHODIMP_(void) CSubPicAllocatorPresenterImpl::SetPosition(RECT w, RECT v)
+{
+    const bool bChanged = UpdateSubtitlePosition(w, v);
+
+	if (bChanged || m_bOtherTransform) {
         Paint(false);
 		m_bOtherTransform = false;
     }

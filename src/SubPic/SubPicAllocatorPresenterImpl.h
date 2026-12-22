@@ -63,6 +63,9 @@ protected:
 
     void InitMaxSubtitleTextureSize(int maxSizeX, int maxSizeY, CSize largestScreen);
 
+    // ClipGuard: SetPosition without the repaint. Returns true when a rect changed.
+    bool UpdateSubtitlePosition(const CRect& windowRect, const CRect& videoRect);
+
     HRESULT AlphaBltSubPic(const CRect& windowRect,
                            const CRect& videoRect,
                            SubPicDesc* pTarget = nullptr,

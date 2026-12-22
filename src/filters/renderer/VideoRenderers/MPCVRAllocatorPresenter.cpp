@@ -164,6 +164,14 @@ HRESULT CMPCVRAllocatorPresenter::RenderEx3(REFERENCE_TIME rtStart,
 {
 	CheckPointer(m_pSubPicQueue, E_UNEXPECTED);
 
+	// ClipGuard: nothing in the engine calls SetPosition, so the video rect stayed 0 x 0 and
+	// text subtitles were rendered blank (CRenderedTextSubtitle::Render gives up on an empty
+	// one). The renderer passes both rects with every frame: take them from here. No repaint:
+	// this is the paint.
+	if (!IsRectEmpty(&viewportRect) && !IsRectEmpty(&croppedVideoRect)) {
+		UpdateSubtitlePosition(viewportRect, croppedVideoRect);
+	}
+
 	if (!g_bExternalSubtitleTime) {
 		if (g_bExternalSubtitle && g_dRate != 0.0) {
 			const REFERENCE_TIME sampleTime = rtStart - g_tSegmentStart;
