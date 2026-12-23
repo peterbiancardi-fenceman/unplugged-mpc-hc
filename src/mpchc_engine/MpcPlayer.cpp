@@ -5,6 +5,7 @@
 // embedded subtitles decode and render exactly as they do in mpc-hc.exe.
 #include "../mpc-hc/TextPassThruFilter.h"
 #include "../Subtitles/RTS.h"          // ClipGuard 1.4.0: separate subtitle files
+#include "../Subtitles/SubRendererSettings.h"   // ClipGuard 1.17.2: subtitle-style setters
 #include "../DSUtil/NullRenderers.h"
 #include "../filters/renderer/VideoRenderers/MPCVRAllocatorPresenter.h"
 
@@ -4912,6 +4913,7 @@ HRESULT MpcPlayer::ApplySettingsFlat(const std::vector<std::string>& sets)
     HdrSettings hdr{};   bool hAny = false;
     MlSettings  ml{};    bool mAny = false;
     OutSettings out{};   bool oAny = false;
+    bool subChanged = false;   // ClipGuard 1.17.2: a Subtitles setting changed -> re-open the external sub
     GeometrySettings geo = pendingGeom_; bool gAny = false;
     NlsSettings nls = pendingNls_; bool nAny = false;
     // Post-fx has no Settings_t mirror to read back from the renderer (it lives in
@@ -5120,6 +5122,17 @@ HRESULT MpcPlayer::ApplySettingsFlat(const std::vector<std::string>& sets)
             else if (name == "dbGrain")    pfx.debandGrain = std::clamp((float)vd(v), 0.0f, 128.0f);
             else hit = false;
             pAny = pAny || hit;
+        } else if (grp == "sub") {
+            // ClipGuard 1.17.2: user-selectable subtitle style. Sets the engine's default
+            // subtitle style; SRT and any unstyled subtitle use it. Values are the player's
+            // option indices, except size which is a percentage.
+            bool hit = true;
+            if      (name == "size")   SetSubStyleSizePct((int)vd(v));
+            else if (name == "colour") SetSubStyleColour((int)vd(v));
+            else if (name == "font")   SetSubStyleFont((int)vd(v));
+            else if (name == "place")  SetSubStylePlace((int)vd(v));
+            else hit = false;
+            subChanged = subChanged || hit;
         } else if (grp == "audio") {
             bool hit = true;
             if (name == "mode") {
@@ -5153,6 +5166,7 @@ HRESULT MpcPlayer::ApplySettingsFlat(const std::vector<std::string>& sets)
     if (gAny) { pendingGeom_ = geo; hasGeom_ = true; }
     if (nAny) { pendingNls_ = nls; hasNls_ = true; }
     if (pAny) { pendingPostFx_ = pfx; hasPostFx_ = true; }
+    if (subChanged) ReloadCurrentSubtitle();   // ClipGuard 1.17.2: show the new subtitle style at once
     // UI-thread entry point: remember, and let the graph owner apply. Never
     // write the renderer from here — see QueueSettingsApply().
     QueueSettingsApply();
@@ -5815,6 +5829,7 @@ HRESULT MpcPlayer::SetExternalSubtitle(const std::wstring& path)
 {
     if (path.empty()) {
         extSub_.Release();
+        extSubPath_.clear();
         ApplySubtitleProvider();
         Log("[SUBS] separate subtitle file removed");
         return S_OK;
@@ -5832,10 +5847,24 @@ HRESULT MpcPlayer::SetExternalSubtitle(const std::wstring& path)
         return E_FAIL;
     }
     extSub_ = loaded;
+    extSubPath_ = path;
     subsOn_ = true;
     ApplySubtitleProvider();
     Log("[SUBS] separate subtitle file loaded: %s", (const char*)shown);
     return S_OK;
+}
+
+// ClipGuard 1.17.2: re-apply the active subtitle after a Subtitles-settings change. A
+// separate subtitle file is re-opened, so its CRenderedTextSubtitle reads the new default
+// style (size / colour / font / placing) at Open. An embedded track is left to pick the
+// new style up on its next (re)selection -- re-splicing a live pin for a style tweak would
+// glitch the picture.
+void MpcPlayer::ReloadCurrentSubtitle()
+{
+    if (!extSubPath_.empty()) {
+        const std::wstring path = extSubPath_;   // copy: SetExternalSubtitle rewrites the member
+        SetExternalSubtitle(path);
+    }
 }
 
 // Rebuild the cached audio fragment the UI polls. Called on graph-safe threads only

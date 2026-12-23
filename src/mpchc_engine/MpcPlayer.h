@@ -882,9 +882,11 @@ private:
     std::vector<SubEntry> subs_;
     int curSub_ = -1;                    // index into subs_, -1 = off
     CComPtr<ISubStream> extSub_;         // ClipGuard 1.4.0: the loaded separate file (wins over subs_)
+    std::wstring extSubPath_;            // ClipGuard 1.17.2: its path, to re-open on a subtitle-style change
     int pendingSubTrack_ = -1;           // applied at connect, like pendingAudioTrack_
     bool subsOn_ = true;
     void ApplySubtitleProvider();        // (re)hands the current provider to subAP_
+    void ReloadCurrentSubtitle();        // ClipGuard 1.17.2: re-apply the active subtitle after a style change
     // One splice at a time, moved to the selected stream: the sink has a single input, so
     // a track change un-splices the old pin and re-splices the new one (MPC-HC gets its
     // per-pin multiplicity by inserting one filter per connected pin; we get it over time).

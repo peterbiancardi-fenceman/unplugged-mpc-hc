@@ -14,6 +14,7 @@
 #include "MpcPlayer.h"
 #include "../filters/renderer/VideoRenderers/RenderersSettings.h"
 #include "../Subtitles/SubRendererSettings.h"
+#include <mutex>                          // ClipGuard 1.17.2: guards the live subtitle style
 
 bool g_bExternalSubtitleTime = false;
 bool g_bExternalSubtitle = false;
@@ -44,9 +45,66 @@ CRenderersSettings& GetRenderersSettings()
     return s;
 }
 
+// ClipGuard 1.17.2: the engine's live default subtitle style. mpc-hc.exe reads the user's
+// subtitle style from the registry; the headless engine has no registry UI, so the player
+// feeds it here through ApplySettingsFlat ("sub.*"), held in this one global and copied
+// out at subtitle Open. The base size is a notch smaller than mpc-hc's fixed 18, which a
+// Valerion user reported as "way too big" on AVS.
+static std::mutex          g_subStyleMtx;
+static SubRendererSettings g_subStyle = [] {
+    SubRendererSettings s;
+    s.defaultStyle.fontSize = 18.0 * 75 / 100.0;   // default 75 % -> 13.5
+    return s;
+}();
+
+// colours[0] is the fill colour, COLORREF 0x00BBGGRR.
+static const COLORREF kSubColours[] = {
+    0x00FFFFFF,   // 0 White
+    0x0000FFFF,   // 1 Yellow
+    0x00FFFF00,   // 2 Cyan
+    0x00C0C0C0,   // 3 Light grey
+    0x0000FF00,   // 4 Green
+};
+static const wchar_t* const kSubFonts[] = {
+    L"Calibri", L"Arial", L"Verdana", L"Tahoma", L"Segoe UI", L"Georgia",
+};
+
+void SetSubStyleSizePct(int pct)
+{
+    if (pct < 50)  pct = 50;
+    if (pct > 150) pct = 150;
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    g_subStyle.defaultStyle.fontSize = 18.0 * pct / 100.0;
+}
+void SetSubStyleColour(int idx)
+{
+    if (idx < 0 || idx >= (int)(sizeof(kSubColours) / sizeof(kSubColours[0]))) idx = 0;
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    g_subStyle.defaultStyle.colors[0] = kSubColours[idx];
+}
+void SetSubStyleFont(int idx)
+{
+    if (idx < 0 || idx >= (int)(sizeof(kSubFonts) / sizeof(kSubFonts[0]))) idx = 0;
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    g_subStyle.defaultStyle.fontName = kSubFonts[idx];
+}
+void SetSubStylePlace(int idx)
+{
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    STSStyle& st = g_subStyle.defaultStyle;
+    switch (idx) {
+        default:
+        case 0: st.scrAlignment = 2; st.marginRect.bottom = 20; break;   // Bottom
+        case 1: st.scrAlignment = 2; st.marginRect.bottom = 60; break;   // Bottom (higher)
+        case 2: st.scrAlignment = 5; break;                              // Middle
+        case 3: st.scrAlignment = 8; st.marginRect.top = 20; break;      // Top
+    }
+}
+
 SubRendererSettings GetSubRendererSettings()
 {
-    return SubRendererSettings();
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    return g_subStyle;
 }
 
 namespace VersionInfo
