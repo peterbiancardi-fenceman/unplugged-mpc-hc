@@ -71,7 +71,7 @@ static const wchar_t* const kSubFonts[] = {
 
 void SetSubStyleSizePct(int pct)
 {
-    if (pct < 50)  pct = 50;
+    if (pct < 25)  pct = 25;   // 1.18.1: was 50
     if (pct > 150) pct = 150;
     std::lock_guard<std::mutex> lk(g_subStyleMtx);
     g_subStyle.defaultStyle.fontSize = 18.0 * pct / 100.0;
@@ -99,6 +99,37 @@ void SetSubStylePlace(int idx)
         case 2: st.scrAlignment = 5; break;                              // Middle
         case 3: st.scrAlignment = 8; st.marginRect.top = 20; break;      // Top
     }
+}
+
+// ClipGuard 1.18.1: MPC-HC's Override placement, same defaults as CAppSettings
+// (fOverridePlacement false, nHorPos 50, nVerPos 90).
+static bool g_subOvr = false;
+static int  g_subHorPct = 50;
+static int  g_subVerPct = 90;
+
+void SetSubOverridePlacement(bool on)
+{
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    g_subOvr = on;
+}
+void SetSubPlacementHorPct(int pct)
+{
+    if (pct < 0)   pct = 0;
+    if (pct > 100) pct = 100;
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    g_subHorPct = pct;
+}
+void SetSubPlacementVerPct(int pct)
+{
+    if (pct < 0)   pct = 0;
+    if (pct > 100) pct = 100;
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    g_subVerPct = pct;
+}
+void GetSubPlacement(bool& on, int& horPct, int& verPct)
+{
+    std::lock_guard<std::mutex> lk(g_subStyleMtx);
+    on = g_subOvr; horPct = g_subHorPct; verPct = g_subVerPct;
 }
 
 SubRendererSettings GetSubRendererSettings()

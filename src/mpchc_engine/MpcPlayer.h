@@ -887,6 +887,7 @@ private:
     bool subsOn_ = true;
     void ApplySubtitleProvider();        // (re)hands the current provider to subAP_
     void ReloadCurrentSubtitle();        // ClipGuard 1.17.2: re-apply the active subtitle after a style change
+    void ApplySubPlacement(ISubStream* ss);   // ClipGuard 1.18.1: MPC-HC's Override placement on the stream that shows
     // One splice at a time, moved to the selected stream: the sink has a single input, so
     // a track change un-splices the old pin and re-splices the new one (MPC-HC gets its
     // per-pin multiplicity by inserting one filter per connected pin; we get it over time).

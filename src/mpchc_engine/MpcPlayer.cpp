@@ -6,6 +6,7 @@
 #include "../mpc-hc/TextPassThruFilter.h"
 #include "../Subtitles/RTS.h"          // ClipGuard 1.4.0: separate subtitle files
 #include "../Subtitles/SubRendererSettings.h"   // ClipGuard 1.17.2: subtitle-style setters
+#include "../Subtitles/VobSubFile.h"           // ClipGuard 1.18.1: CVobSubSettings::SetAlignment
 #include "../DSUtil/NullRenderers.h"
 #include "../filters/renderer/VideoRenderers/MPCVRAllocatorPresenter.h"
 
@@ -5131,6 +5132,9 @@ HRESULT MpcPlayer::ApplySettingsFlat(const std::vector<std::string>& sets)
             else if (name == "colour") SetSubStyleColour((int)vd(v));
             else if (name == "font")   SetSubStyleFont((int)vd(v));
             else if (name == "place")  SetSubStylePlace((int)vd(v));
+            else if (name == "ovr")    SetSubOverridePlacement((int)vd(v) != 0);   // 1.18.1: MPC-HC Override placement
+            else if (name == "hpos")   SetSubPlacementHorPct((int)vd(v));
+            else if (name == "vpos")   SetSubPlacementVerPct((int)vd(v));
             else hit = false;
             subChanged = subChanged || hit;
         } else if (grp == "audio") {
@@ -5805,12 +5809,16 @@ void MpcPlayer::ApplySubtitleProvider()
     // selected - indexing it by track number was the bug that made every switch after
     // the first silently clear the provider.
     CComPtr<ISubPicProvider> prov;
+    ISubStream* shown = nullptr;   // 1.18.1: the stream that shows, for the placement below
     if (subsOn_ && extSub_) {
         // ClipGuard 1.4.0: a separate subtitle file, when one is loaded, is what shows.
         prov = CComQIPtr<ISubPicProvider>(extSub_);
+        shown = extSub_;
     } else if (subsOn_ && curSub_ >= 0 && !subs_.empty()) {
         prov = CComQIPtr<ISubPicProvider>(subs_[0].stream);
+        shown = subs_[0].stream;
     }
+    if (shown) ApplySubPlacement(shown);
     subAP_->SetSubPicProvider(prov);
     // Log the three gate inputs, not just the outcome: "cleared" alone cannot say
     // WHICH of subsOn_/curSub_/subs_ vetoed the attach, and on 2026-10-26 that
@@ -5864,6 +5872,28 @@ void MpcPlayer::ReloadCurrentSubtitle()
     if (!extSubPath_.empty()) {
         const std::wstring path = extSubPath_;   // copy: SetExternalSubtitle rewrites the member
         SetExternalSubtitle(path);
+    } else if (subsOn_ && curSub_ >= 0 && !subs_.empty()) {
+        // 1.18.1: an embedded track takes a placement change at once: the provider is
+        // handed over again (no re-splice), and ApplySubtitleProvider sets the placement.
+        ApplySubtitleProvider();
+    }
+}
+
+// ClipGuard 1.18.1: MPC-HC's Override placement, applied the way CMainFrame does it
+// (MainFrm.cpp, the subtitle settings for a stream): text subtitles through
+// CRenderedTextSubtitle::SetAlignment then Deinit (laid out again at the next render),
+// DVD subtitles through CVobSubSettings::SetAlignment. Blu-ray (PGS) and DVB subtitles
+// have no placement override in MPC-HC either, so they are left as they are.
+void MpcPlayer::ApplySubPlacement(ISubStream* ss)
+{
+    bool on = false; int hor = 50, ver = 90;
+    GetSubPlacement(on, hor, ver);
+    CAutoLock lock(&subLock_);
+    if (auto pRTS = dynamic_cast<CRenderedTextSubtitle*>(ss)) {
+        pRTS->SetAlignment(on, hor, ver);
+        pRTS->Deinit();
+    } else if (auto pVSS = dynamic_cast<CVobSubSettings*>(ss)) {
+        pVSS->SetAlignment(on, hor, ver);
     }
 }
 
