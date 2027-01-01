@@ -35,12 +35,13 @@ struct CgCaptureAudioShm {          // written by ClipGuard Media Player (ClipGu
     volatile LONG magic;            // 'CGA1'
     volatile LONG version;          // 1
     volatile LONG enabled;          // 1 = play the card's audio
-    volatile LONG lookAhead;        // frames the picture is held back (0 .. 48 since 1.16.2; used only without the renderer's figures)
+    volatile LONG lookAhead;        // frames the picture is held back (0 .. 48 since 2.244.24; used only without the renderer's figures)
     volatile LONG trimMs;           // 2.194.0: the files' lip sync (+ RIFE's), ms
     // 2.70.0: written back here, for the player's Info card
     volatile LONG state;            // 0 off, 1 PCM playing, 2 bitstream (muted), 3 no sound on the card
     volatile LONG active;           // channels carrying sound in the last second
     volatile LONG device;           // 0 none, 1 exclusive, 2 shared
+    volatile LONG outCh;            // weekend 17: the channels played (0 while none), written before device
 };
 
 class CaptureAudio {
@@ -91,7 +92,7 @@ public:
         if (m_wake) SetEvent(m_wake);
         m_thread.join();
         if (m_wake) { CloseHandle(m_wake); m_wake = nullptr; }
-        if (m_shm) { Pub(&m_shm->state, 0); Pub(&m_shm->active, 0); Pub(&m_shm->device, 0); }
+        if (m_shm) { Pub(&m_shm->state, 0); Pub(&m_shm->active, 0); Pub(&m_shm->device, 0); Pub(&m_shm->outCh, 0); }
     }
 
     void SetFps(LONG num, LONG den) {
@@ -188,6 +189,9 @@ private:
 
     enum Kind { kInt32, kInt16, kFloat };
 
+    volatile LONG m_outLate = 0;   // 2.199.7: output refills later than the buffer lasts
+    float m_gain = 1.0f;           // 2.199.8: the fade on jumps and starts (0..1)
+    bool m_jumpPending = false;    // 2.199.8: fading out; the jump comes when the fade reaches 0
     void Log(const char* fmt, ...) {
         char buf[512];
         va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
@@ -208,7 +212,7 @@ private:
         if (m_lz[0] != 0x4C415352) return false;
         const LONG lat = m_lz[16], hold = m_lz[6];
         const DWORD age = GetTickCount() - (DWORD)m_lz[17];
-        if (lat < 0 || lat > 1000 || hold < 0 || hold > 5000 || age > 1500) return false;   // 1.16.2: was 2000 (48 frames at 23.976 fps are 2002 ms)
+        if (lat < 0 || lat > 1000 || hold < 0 || hold > 5000 || age > 1500) return false;   // 2.244.24: was 2000 (48 frames at 23.976 fps are 2002 ms)
         ms = (double)lat + (double)hold;
         return true;
     }
@@ -219,8 +223,8 @@ private:
     LONG TargetFrames() {
         LONG la = 0, trim = 0;
         if (m_shm && m_shm->magic == 0x31414743) { la = m_shm->lookAhead; trim = m_shm->trimMs; }
-        if (la < 0 || la > 48) la = 0;   // 1.16.2: was 24 (48 frames counted as 0: the sound at the 80 ms floor)
-        if (trim < -1000 || trim > 1000) trim = 0;
+        if (la < 0 || la > 48) la = 0;   // 2.244.24: was 24 (48 frames counted as 0: the sound at the 80 ms floor)
+        // 2.261.0: the lip sync is used as the player sends it (anything past +-1000 ms was made 0: the player sends up to 1000 plus RIFE's time)
         const double fps = (double)m_fpsNum / (double)(m_fpsDen > 0 ? m_fpsDen : 1);
         double pic = 0.0;
         m_rendOk = RendererDelay(pic);
@@ -234,7 +238,7 @@ private:
     static GUID SubPcm()   { GUID g = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; return g; }
     static GUID SubFloat() { GUID g = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; return g; }
 
-    static WAVEFORMATEXTENSIBLE Fmt(int ch, int container, int valid, bool flt) {
+    static WAVEFORMATEXTENSIBLE Fmt(int ch, int container, int valid, bool flt, DWORD mask) {
         WAVEFORMATEXTENSIBLE f = {};
         f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
         f.Format.nChannels = (WORD)ch;
@@ -244,7 +248,7 @@ private:
         f.Format.nAvgBytesPerSec = 48000 * f.Format.nBlockAlign;
         f.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
         f.Samples.wValidBitsPerSample = (WORD)valid;
-        f.dwChannelMask = ch == 8 ? 0x63F : 0x3;   // 7.1 surround (FL FR FC LFE BL BR SL SR) / stereo
+        f.dwChannelMask = mask;
         f.SubFormat = flt ? SubFloat() : SubPcm();
         return f;
     }
@@ -267,6 +271,28 @@ private:
         }
         for (; o < 8; o++) map[o][0] = map[o][1] = -1;
         if (mask == 0) { map[0][0] = 0; map[0][1] = -1; if (outCh > 1) { map[1][0] = 1; map[1][1] = -1; } }
+    }
+
+    // weekend 17: a stereo device: the centre and the surrounds go into left and right at -3 dB (before: dropped, so speech was lost).
+    // The bass channel is left out, as usual in a stereo mix. Sound with only left and right in it passes untouched. Where the sum is
+    // too loud for the device the whole is turned down (within 1 ms, back over about half a second) instead of cut off. g: kept between calls.
+    static void FoldStereo(int32_t* tmp, UINT32 n, double& g) {
+        double peak = 0.0;
+        for (UINT32 i = 0; i < n; i++) {
+            const int32_t* s = tmp + (size_t)i * 8;
+            const double l = fabs(s[0] + 0.70710678 * ((double)s[2] + s[4] + s[6])), r = fabs(s[1] + 0.70710678 * ((double)s[2] + s[5] + s[7]));
+            if (l > peak) peak = l;
+            if (r > peak) peak = r;
+        }
+        const double full = 2147483647.0, aim = peak > full ? full / peak : 1.0;
+        for (UINT32 i = 0; i < n; i++) {
+            if (g > aim) { g -= (1.0 - 0.1) / 48.0; if (g < aim) g = aim; }
+            else if (g < aim) { g += 1.0 / 24000.0; if (g > aim) g = aim; }
+            int32_t* s = tmp + (size_t)i * 8;
+            if (g == 1.0 && !(s[2] | s[4] | s[5] | s[6] | s[7])) continue;
+            double v[2] = { (s[0] + 0.70710678 * ((double)s[2] + s[4] + s[6])) * g, (s[1] + 0.70710678 * ((double)s[2] + s[5] + s[7])) * g };
+            for (int c = 0; c < 2; c++) s[c] = (int32_t)lrint(v[c] > full ? full : (v[c] < -full ? -full : v[c]));
+        }
     }
 
     static double I0(double x) {
@@ -320,27 +346,36 @@ private:
                 else if (m_offSince == 0) m_offSince = now;
                 else if (now - m_offSince >= 1000) fix = true;
             }
-            if (fix) {
+            // 2.199.8: a jump cut the sound mid-wave (a pop or static at the receiver, e.g. when a film stops and the
+            // look-ahead goes from 24 frames to none): the sound now fades out over 5 ms, jumps, and fades back in
+            if (fix && !m_jumpPending) {
                 m_offSince = 0; m_resyncs++;
-                if (fill > (LONGLONG)target) { m_r = m_w - (ULONGLONG)target; m_frac = 0.0; m_avg = target; fill = target; ev = 2; }
+                if (fill > (LONGLONG)target) { m_jumpPending = true; ev = 2; }
                 else { m_primed = false; ev = 3; }
+            }
+            if (m_jumpPending && m_gain <= 0.0f) {
+                m_jumpPending = false;
+                if (fill > (LONGLONG)target) { m_r = m_w - (ULONGLONG)target; m_frac = 0.0; m_avg = target; fill = target; }
             }
         }
         m_lastTarget = target;
         // 2.195.0: the first start waits until the delay has settled: the renderer's figures there and the target
         // steady (within 10 ms) for 1.5 s, so the sound starts once at the right delay instead of skipping while the
-        // renderer's look-ahead and its capture-to-screen time settle. Without the renderer's figures: after 5 s.
+        // renderer's look-ahead and its capture-to-screen time settle (2.196.0: no 5 s limit with the renderer's figures; 20 s safety). Without them: after 5 s.
         bool settled = true;
         if (!m_primed && m_resyncs == 0 && m_underruns == 0) {
             if (m_settleSince == 0 || target - m_settleRef > 480 || m_settleRef - target > 480) { m_settleRef = target; m_settleSince = now; }
-            settled = (m_rendOk && now - m_settleSince >= 1500) || now - m_startedAt >= 5000;
+            // 2.196.0: with the renderer's figures, as long as it takes to settle (safety: 20 s); without them, 5 s
+            settled = m_rendOk ? (now - m_settleSince >= 1500 || now - m_startedAt >= 20000) : now - m_startedAt >= 5000;
         }
         if (!m_primed && settled && fill >= (LONGLONG)target && fill >= need) {  // start (or restart) at the target delay
             m_r = m_w - (ULONGLONG)target; m_frac = 0.0; m_avg = target; m_ratio = 1.0; fill = target; m_primed = true;
+            m_gain = 0.0f; m_jumpPending = false;   // 2.199.8: fades in
             if (ev == 0) ev = 4;
         }
         if (!m_primed) {
             memset(tmp, 0, (size_t)n * 8 * sizeof(int32_t));
+            m_gain = 0.0f; m_jumpPending = false;
         } else {
             const double a = (double)n / (48000.0 * 2.0);                         // 2 s average
             m_avg += ((double)fill - m_avg) * a;
@@ -360,9 +395,13 @@ private:
                     const int32_t* s = &m_ring[(size_t)((base + k) % m_cap) * 8];
                     for (int c = 0; c < 8; c++) acc[c] += h * s[c];
                 }
+                // 2.199.8: 5 ms ramps (240 samples): down before a jump, up after a jump or a start
+                if (m_jumpPending) { m_gain -= 1.0f / 240.0f; if (m_gain < 0.0f) m_gain = 0.0f; }
+                else if (m_gain < 1.0f) { m_gain += 1.0f / 240.0f; if (m_gain > 1.0f) m_gain = 1.0f; }
+                const double g = m_gain;
                 int32_t* d = tmp + (size_t)i * 8;
                 for (int c = 0; c < 8; c++) {
-                    double v = acc[c];
+                    double v = acc[c] * g;
                     if (v > 2147483647.0) v = 2147483647.0; else if (v < -2147483648.0) v = -2147483648.0;
                     d[c] = (int32_t)lrint(v);
                 }
@@ -388,8 +427,8 @@ private:
         if (ev == 4) Log("[CAPTURE AUDIO] sound starts at the delay %.0f ms (%s)", target / 48.0, m_rendOk ? "picture's time from the renderer + lip sync" : "look-ahead + lip sync; no figures from the renderer");
         if (ev == 2 && rs <= 20) Log("[CAPTURE AUDIO] sound more than 40 ms late: jumped to the target delay %.0f ms (%u so far)", target / 48.0, rs);
         if (ev == 3 && rs <= 20) Log("[CAPTURE AUDIO] sound more than 40 ms early: building up to the target delay %.0f ms (%u so far)", target / 48.0, rs);
-        if (stat) Log("[CAPTURE AUDIO] clock: speed %+.0f ppm, queue %.0f ms (target %.0f ms), ran out %u, jumps %u",
-                      ppm, avgMs, target / 48.0, und, rs);
+        if (stat) Log("[CAPTURE AUDIO] clock: speed %+.0f ppm, queue %.0f ms (target %.0f ms), ran out %u, jumps %u, output gaps %u",
+                      ppm, avgMs, target / 48.0, und, rs, (unsigned)m_outLate);
     }
 
     void RenderLoop() {
@@ -423,11 +462,15 @@ private:
         int outCh = 0;
         bool exclusive = false;
         if (SUCCEEDED(hr)) {
-            struct Try { int ch, cont, valid; Kind k; } tries[] = {
-                { 8, 32, 24, kInt32 }, { 8, 32, 32, kInt32 }, { 8, 16, 16, kInt16 },
-                { 2, 32, 24, kInt32 }, { 2, 32, 32, kInt32 }, { 2, 16, 16, kInt16 } };
+            // weekend 17: 5.1 before stereo (18 Dec: Windows took 5.1 but not 7.1, so it fell to stereo and the centre was lost).
+            // 7.1 (FL FR FC LFE BL BR SL SR), 5.1 with side or back surrounds (BuildMap adds the other pair to them), stereo.
+            struct Try { int ch, cont, valid; Kind k; DWORD mask; } tries[] = {
+                { 8, 32, 24, kInt32, 0x63F }, { 8, 32, 32, kInt32, 0x63F }, { 8, 16, 16, kInt16, 0x63F },
+                { 6, 32, 24, kInt32, 0x60F }, { 6, 32, 32, kInt32, 0x60F }, { 6, 16, 16, kInt16, 0x60F },
+                { 6, 32, 24, kInt32, 0x3F }, { 6, 32, 32, kInt32, 0x3F }, { 6, 16, 16, kInt16, 0x3F },
+                { 2, 32, 24, kInt32, 0x3 }, { 2, 32, 32, kInt32, 0x3 }, { 2, 16, 16, kInt16, 0x3 } };
             for (const Try& t : tries) {
-                WAVEFORMATEXTENSIBLE f = Fmt(t.ch, t.cont, t.valid, false);
+                WAVEFORMATEXTENSIBLE f = Fmt(t.ch, t.cont, t.valid, false, t.mask);
                 if (ac->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, (WAVEFORMATEX*)&f, nullptr) == S_OK) {
                     fmt = f; kind = t.k; outCh = t.ch; exclusive = true; break;
                 }
@@ -480,6 +523,7 @@ private:
         int map[8][2];
         BuildMap(mask, outCh, map);
         std::vector<int32_t> tmp;
+        double fold = 1.0;
         if (SUCCEEDED(hr)) {
             const int sr = exclusive ? 48000 : (mix ? (int)mix->nSamplesPerSec : 48000);
             if (sr != 48000) hr = E_NOTIMPL;   // the card is 48 kHz; Windows' own rate must match in shared mode
@@ -487,16 +531,32 @@ private:
                 Log("[CAPTURE AUDIO] playing on the default device: %s, %d ch, %s, buffer %u frames",
                     exclusive ? "exclusive" : "shared", outCh, kind == kFloat ? "float" : (kind == kInt16 ? "16-bit" : "32-bit"), (unsigned)bufFrames);
                 tmp.assign((size_t)bufFrames * 8, 0);
-                if (m_shm) Pub(&m_shm->device, exclusive ? 1 : 2);
+                if (m_shm) { Pub(&m_shm->outCh, outCh); Pub(&m_shm->device, exclusive ? 1 : 2); }
                 BYTE* p = nullptr;
                 if (SUCCEEDED(rc->GetBuffer(bufFrames, &p))) rc->ReleaseBuffer(bufFrames, AUDCLNT_BUFFERFLAGS_SILENT);
                 hr = ac->Start();
             }
         }
+        // 2.199.7: a refill later than the buffer lasts means the device ran dry: a click or static at the receiver.
+        // Logged with its time (the first 30, then a count in the clock line), to match against what was heard.
+        LARGE_INTEGER qf, qLast; QueryPerformanceFrequency(&qf); qLast.QuadPart = 0;
+        const double bufMs = bufFrames * 1000.0 / 48000.0;
         while (SUCCEEDED(hr) && !m_quit) {
             HANDLE h[2] = { ev, m_wake };
             WaitForMultipleObjects(2, h, FALSE, 100);
             if (m_quit) break;
+            {
+                LARGE_INTEGER q; QueryPerformanceCounter(&q);
+                if (qLast.QuadPart != 0 && qf.QuadPart > 0) {
+                    const double gapMs = (double)(q.QuadPart - qLast.QuadPart) * 1000.0 / (double)qf.QuadPart;
+                    if (gapMs > bufMs * 1.8 + 2.0) {
+                        const unsigned nLate = (unsigned)InterlockedIncrement(&m_outLate);
+                        if (nLate <= 30) Log("[CAPTURE AUDIO] output refilled %.1f ms after the last (buffer %.1f ms): the device likely ran dry, a gap of about %.0f ms (%u so far)",
+                                             gapMs, bufMs, gapMs - bufMs, nLate);
+                    }
+                }
+                qLast = q;
+            }
             UINT32 n = bufFrames;
             if (!exclusive) {
                 UINT32 pad = 0;
@@ -509,6 +569,7 @@ private:
             hr = rc->GetBuffer(n, &p);
             if (FAILED(hr)) break;
             Take(tmp.data(), n);
+            if (outCh == 2) FoldStereo(tmp.data(), n, fold);
             for (UINT32 i = 0; i < n; i++) {
                 const int32_t* s = tmp.data() + (size_t)i * 8;
                 for (int c = 0; c < outCh; c++) {
@@ -523,7 +584,7 @@ private:
             }
             hr = rc->ReleaseBuffer(n, 0);
         }
-        if (m_shm) Pub(&m_shm->device, 0);
+        if (m_shm) { Pub(&m_shm->device, 0); Pub(&m_shm->outCh, 0); }
         if (ac) ac->Stop();
         if (rc) rc->Release();
         if (ac) ac->Release();

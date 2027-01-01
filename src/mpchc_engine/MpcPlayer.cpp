@@ -19,6 +19,7 @@
 #include <moreuuids.h>
 #include "PostFxShaders.h"
 #include "NlsShader.h"
+#include "FelTap.h"   // 2.87.0 (Test only): Dolby Vision P7 FEL
 
 #include <windows.h>
 #include <qnetwork.h>   // IAMExtendedSeeking + its IID (LAVSplitter's chapter interface)
@@ -2295,9 +2296,31 @@ HRESULT MpcPlayer::BuildGraph(std::wstring_view source)
         CComPtr<IPin> splOut = FindPin(splitter, PINDIR_OUTPUT);
         CComPtr<IPin> decIn = FindPin(decoder, PINDIR_INPUT);
         if (!splOut || !decIn) return E_POINTER;
-        hr = ConnectPinsDirect(splOut, decIn, "LAV Splitter -> LAV Video");
-        Log("[GRAPH] connect LAV Splitter -> LAV Video hr=0x%08X", (unsigned)hr);
-        if (FAILED(hr)) return hr;
+        // 2.87.0 (Test only, private): Dolby Vision P7 FEL. For HEVC, when ClipGuard
+        // is a test build with Dolby Vision FEL on, an in-place tap between the
+        // splitter and LAV Video decodes the enhancement layer for the renderer.
+        bool felTapped = false;
+        if (FelTapWanted(splOut)) {
+            HRESULT thr = S_OK;
+            CComPtr<IBaseFilter> tap = new CFelTap(&thr, [this](const std::string& line) { Log("%s", line.c_str()); });
+            if (SUCCEEDED(thr) && SUCCEEDED(graph_->AddFilter(tap, L"ClipGuard FEL tap"))) {
+                CComPtr<IPin> tIn = FindPin(tap, PINDIR_INPUT);
+                CComPtr<IPin> tOut = FindPin(tap, PINDIR_OUTPUT);
+                if (tIn && tOut && SUCCEEDED(ConnectPinsDirect(splOut, tIn, "LAV Splitter -> FEL tap"))
+                        && SUCCEEDED(ConnectPinsDirect(tOut, decIn, "FEL tap -> LAV Video"))) {
+                    felTapped = true;
+                    Log("[GRAPH] FEL tap in: LAV Splitter -> FEL tap -> LAV Video");
+                } else {
+                    graph_->RemoveFilter(tap);   // disconnects its pins
+                    Log("[GRAPH] FEL tap could not connect; LAV Splitter -> LAV Video directly");
+                }
+            }
+        }
+        if (!felTapped) {
+            hr = ConnectPinsDirect(splOut, decIn, "LAV Splitter -> LAV Video");
+            Log("[GRAPH] connect LAV Splitter -> LAV Video hr=0x%08X", (unsigned)hr);
+            if (FAILED(hr)) return hr;
+        }
     }
 
     if (!bDeckLinkDirect) {
@@ -2495,6 +2518,33 @@ void MpcPlayer::AddBuildWarning(const std::string& code)
     buildWarnings_.push_back(code);
 }
 
+// 2.87.0 (Test only): the FEL tap goes in for HEVC when ClipGuard (test build)
+// has Dolby Vision FEL on: Local\ClipGuard_v1, magic "DBLE" at 0, buildKind at
+// 160 (1 = test), fel at 220 (ClipGuard.cs OFel).
+bool MpcPlayer::FelTapWanted(IPin* splOut)
+{
+    bool on = false;
+    if (HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\ClipGuard_v1")) {
+        if (const BYTE* v = (const BYTE*)MapViewOfFile(h, FILE_MAP_READ, 0, 0, 256)) {
+            on = *(const uint32_t*)(v + 0) == 0x454C4244u && *(const int32_t*)(v + 160) == 1 && *(const int32_t*)(v + 220) != 0;
+            UnmapViewOfFile(v);
+        }
+        CloseHandle(h);
+    }
+    if (!on || !splOut) return false;
+    bool hevc = false;
+    CComPtr<IEnumMediaTypes> e;
+    if (SUCCEEDED(splOut->EnumMediaTypes(&e)) && e) {
+        AM_MEDIA_TYPE* pmt = nullptr;
+        if (e->Next(1, &pmt, nullptr) == S_OK && pmt) {
+            CMediaType mt(*pmt);
+            hevc = CFelTap::IsHevc(&mt);
+            DeleteMediaType(pmt);
+        }
+    }
+    return hevc;
+}
+
 HRESULT MpcPlayer::ConnectPinsDirect(IPin* out, IPin* in, const char* what)
 {
     if (!out || !in) return E_POINTER;
@@ -2614,6 +2664,16 @@ void MpcPlayer::ApplyDecklinkColorToRenderer()
     Settings_t s;
     vr->GetSettings(s);
     s.iInputColorSpace = decklinkSettings_.inputColorSpace;
+    {   // ClipGuard 2.128.0: a source that always sends BT.2020 SDR under a BT.601/709
+        // label: CLIPGUARD_CAPTURE_SDR2020=1 (set by the player) makes it 2020-SDR (ICS 3): BT.2020
+        // colours and BT.2020 YCbCr matrix.
+        char b[4] = {};
+        const DWORD n = GetEnvironmentVariableA("CLIPGUARD_CAPTURE_SDR2020", b, (DWORD)sizeof(b));
+        if (n > 0 && n < sizeof(b) && b[0] == '1' && (s.iInputColorSpace == 1 || s.iInputColorSpace == 2)) {
+            Log("[DECKLINK][engine] CLIPGUARD_CAPTURE_SDR2020: iInputColorSpace %d -> 3 (BT.2020 SDR)", s.iInputColorSpace);
+            s.iInputColorSpace = 3;
+        }
+    }
     Log("[DECKLINK][engine] pushing iInputColorSpace=%d to MPCVR", s.iInputColorSpace);
     vr->SetSettings(s);
 }
@@ -4741,7 +4801,7 @@ std::string MpcPlayer::GetUiStatusJson() const
         snprintf(chBuf, sizeof(chBuf), ",\"chapters\":[%s]", acc.c_str());
     }
 
-    char b1[2300];
+    char b1[2600];
     int dispW = 0, dispH = 0;
     if (renderTarget_) {
         RECT wr{};
@@ -4752,12 +4812,12 @@ std::string MpcPlayer::GetUiStatusJson() const
         "\"render\":{\"recv\":%u,\"draw\":%.2f,\"lagMs\":%.1f,\"drop\":%u,\"skip\":%u,\"fail\":%u},"
         "\"dl\":{\"stream\":%d,\"w\":%d,\"h\":%d,\"fpsNum\":%d,\"fpsDen\":%d,\"cs\":%d,\"eotf\":%d,"
         "\"arrived\":%llu,\"delv\":%llu,\"skip\":%llu,\"gate\":%llu,\"qdrop\":%llu,\"reneg\":%llu,\"refUs\":%llu,"
-        // HDR static metadata the CARD parsed (ST 2086). Five specifiers here MUST
-        // stay matched by five arguments further down — adding one without the other
+        // HDR static metadata the CARD parsed (ST 2086), then rgbProbe (2.121.0) and the Dolby Vision tunnel
+        // (2.122.0). Ten specifiers here MUST stay matched by ten arguments further down — adding one without the other
         // is undefined behaviour, and it presents as the whole UI going blank rather
         // than as anything pointing here. MSVC's C4473 catches it: build with
         // warnings visible, not filtered to "error".
-        "\"hdrMeta\":%d,\"maxCLL\":%.0f,\"maxFALL\":%.0f,\"masterMax\":%.0f,\"masterMin\":%.4f},"
+        "\"hdrMeta\":%d,\"maxCLL\":%.0f,\"maxFALL\":%.0f,\"masterMax\":%.0f,\"masterMin\":%.4f,\"rgbProbe\":%d,\"dvt\":%d,\"dvf\":%llu,\"dvr\":%llu,\"dvms\":%.1f},"
         "\"signal\":{\"locked\":%d,\"w\":%d,\"h\":%d,\"fpsNum\":%d,\"fpsDen\":%d,\"cs\":%d,\"dr\":%d,\"depth\":%d,\"chroma\":%d,\"il\":%d},"
         "\"media\":{\"valid\":%d,\"w\":%d,\"h\":%d,\"fps\":%.3f,\"subtype\":\"%ls\",\"hdr\":%d,\"tf\":%d,\"prim\":%d,\"fmt\":%d,\"dovi\":%d},"
         "\"cfg\":{\"ics\":%d,\"convSdr\":%d,\"sdrNits\":%d,\"scPeak\":%.4f,\"scAvg\":%.4f,"
@@ -4788,7 +4848,8 @@ std::string MpcPlayer::GetUiStatusJson() const
         (unsigned long long)dl.framesSkipped, (unsigned long long)dl.gateDropped,
         (unsigned long long)dl.droppedQueue, (unsigned long long)dl.renegotiations,
         (unsigned long long)dl.lastRefUs,
-        dl.hasHdrStaticMeta, dl.hdrMaxCLL, dl.hdrMaxFALL, dl.hdrMasteringMaxNits, dl.hdrMasteringMinNits,
+        dl.hasHdrStaticMeta, dl.hdrMaxCLL, dl.hdrMaxFALL, dl.hdrMasteringMaxNits, dl.hdrMasteringMinNits, dl.rgbProbe,
+        dl.dvMode, (unsigned long long)dl.dvFrames, (unsigned long long)dl.dvRejected, (double)dl.dvMs,
         sigLocked, sigW, sigH, sigNum, sigDen, sigCs, sigDr, sigDepth, sigChroma, sigIl,
         vs.valid ? 1 : 0, vs.width, vs.height,
         vs.avgTimePerFrame100ns > 0 ? 10000000.0 / vs.avgTimePerFrame100ns : 0.0,
@@ -5154,7 +5215,7 @@ HRESULT MpcPlayer::ApplySettingsFlat(const std::vector<std::string>& sets)
             else if (name == "delay") {
                 // ClipGuard: lip sync. LAV Audio shifts the audio's timestamps by this many
                 // ms (+ = audio later), PCM and bitstream alike, live without a rebuild.
-                audioDelayMs_ = (int)std::clamp(vd(v), -2000.0, 2000.0);
+                audioDelayMs_ = (int)vd(v);   // 2.260.1: no limit (was -2000..2000: a longer hold was cut to 2000)
                 ApplyAudioDelay();
             }
             else hit = false;

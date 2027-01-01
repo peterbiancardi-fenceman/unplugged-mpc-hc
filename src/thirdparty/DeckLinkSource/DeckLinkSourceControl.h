@@ -50,6 +50,20 @@ struct DeckLinkSourceStats {
     float hdrMaxFALL = 0.0f;                 // MaxFALL, nits
     float hdrMasteringMaxNits = 0.0f;        // mastering display peak, nits
     float hdrMasteringMinNits = 0.0f;        // mastering display black, nits
+
+    // ClipGuard 2.121.0: which capture pixel formats the card reports for HDMI
+    // (IDeckLinkInput::DoesSupportVideoMode, no input conversion). -1 = not asked yet.
+    // Bits 0-4: at 2160p23.98 -- 10-bit RGB, 8-bit ARGB, 8-bit BGRA, 12-bit RGB,
+    // 10-bit YUV; bits 8-12: the same at the current detected mode; bit 16 = asked;
+    // bit 17 = a query failed.
+    int   rgbProbe = -1;
+
+    // ClipGuard 2.122.0: the Dolby Vision tunnel. dvMode -1 off, 0 YUV capture, 1 RGB with no
+    // tunnel, 2 Dolby Vision, 3 locked but black (no usable metadata).
+    int   dvMode = -1;
+    unsigned long long dvFrames = 0;         // r210 frames decoded
+    unsigned long long dvRejected = 0;       // frames without usable metadata
+    float dvMs = 0.0f;                       // decode + unpack time per frame, ms
 };
 
 // Format-change notification (the SDK's VideoInputFormatChanged, propagated

@@ -1005,5 +1005,6 @@ private:
     std::thread           m_liveThread;
     LogSink logSink_;
     void Log(const char* fmt, ...) const;    // routes to logSink_
+    bool FelTapWanted(IPin* splOut);         // 2.87.0 (Test only): Dolby Vision P7 FEL tap
     mutable Snapshot snapshot_;
 };

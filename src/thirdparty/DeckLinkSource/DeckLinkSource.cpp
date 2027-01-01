@@ -17,12 +17,14 @@
 #include <cstdio>      // vsnprintf
 #include <string.h>
 #include <thread>      // std::thread (capture-session worker)
-#include <mutex>       // 1.1.0: Low latency's clock
+#include <mutex>       // 2.126.1: Low latency's clock
 
 #include "DeckLinkAPI_h.h"   // DeckLink C++ SDK (vendored; GUIDs live in DeckLinkAPI_i.c)
 #include "DeckLinkSourceControl.h"   // IDeckLinkSourceControl (engine control surface)
 #include "CaptureAudio.h"            // ClipGuard Media Player: the card's HDMI audio (only when asked)
-#include "IMediaSideData.h"          // 1.1.0: per-frame timing for the renderer's latency readout
+#include <cstddef>                   // offsetof
+#include "cg_dv_capture.h"           // ClipGuard 2.122.0: the Dolby Vision RGB tunnel (TV-led)
+#include "IMediaSideData.h"          // LAV side data: Dolby Vision metadata for the renderer
 
 // Values from DeckLink SDK 14.2 (DeckLinkAPI.h) that this vendored header
 // predates. They are stable ABI — a detected-colours-space fourcc, a frame
@@ -35,6 +37,90 @@ constexpr LONGLONG kBmdColorspaceDolbyVisionNative = 0x446f5669;
 constexpr DWORD    kBmdFrameContainsDolbyVisionMetadata = 1u << 4;
 constexpr BMDDeckLinkFrameMetadataID kBmdFrameMetadataDolbyVision =
     (BMDDeckLinkFrameMetadataID)0x646f7669;
+
+// ---- ClipGuard 2.122.0: Dolby Vision RGB tunnel -----------------------------------
+// On only when the player sets CLIPGUARD_DV_TUNNEL=1 (Settings > Dolby Vision tunnel, test
+// build). Then an RGB signal is captured as 10-bit RGB (r210) instead of being converted to
+// YUV by the card, and cg_dv::Tunnel decodes it (see cg_dv_capture.h). Off = unchanged.
+// ClipGuard 2.126.1: Low latency (Video Processor). Each frame is stamped with the playback
+// clock's time when the card delivered it, plus two thirds of a frame, so the renderer shows it
+// within a refresh instead of on a schedule that started at the first frame. No frame is
+// dropped. CLIPGUARD_LOW_LATENCY=1, read for every frame.
+static bool LowLatencyOn()
+{
+    char b[4] = {};
+    const DWORD n = GetEnvironmentVariableA("CLIPGUARD_LOW_LATENCY", b, (DWORD)sizeof(b));
+    return n > 0 && n < sizeof(b) && b[0] == '1';
+}
+
+// ClipGuard 2.128.4: the player sets CLIPGUARD_CAPTURE_SDR2020=1 when the input is such a source,
+// which always sends BT.2020 SDR.
+static bool CaptureSdr2020On()
+{
+    char b[4] = {};
+    const DWORD n = GetEnvironmentVariableA("CLIPGUARD_CAPTURE_SDR2020", b, (DWORD)sizeof(b));
+    return n > 0 && n < sizeof(b) && b[0] == '1';
+}
+
+static bool DvTunnelOn()
+{
+    char b[4] = {};
+    const DWORD n = GetEnvironmentVariableA("CLIPGUARD_DV_TUNNEL", b, (DWORD)sizeof(b));
+    return n > 0 && n < sizeof(b) && b[0] == '1';
+}
+// LAV's side-data GUIDs (local copies, so nothing here defines the shared symbols).
+static const GUID kIID_DoviV2  = { 0xf1949f1c, 0x7474, 0x4f0f, { 0xb1, 0x10, 0xfb, 0x73, 0x4c, 0x08, 0x85, 0x1d } };
+static const GUID kIID_DoviOld = { 0x277ee779, 0x13f4, 0x434e, { 0xbd, 0xec, 0x3d, 0x6f, 0x8c, 0x0e, 0x15, 0xd2 } };
+// ClipGuard's own marker: the frame comes from the HDMI Dolby Vision tunnel. One DWORD:
+// 1 = picture + metadata, 2 = black (locked, no usable metadata). The renderer uses it to
+// take the metadata whatever "prefer Dolby Vision" says, and to drop it when it stops.
+static const GUID kIID_CgDvTunnel = { 0x5c1f0e2a, 0x8d3b, 0x4f71, { 0x9a, 0x64, 0x2e, 0x7b, 0x41, 0xc0, 0x93, 0xd5 } };
+// ClipGuard 2.125.0: when each frame arrived from the card, was queued for the forwarder and
+// was handed to the renderer (QueryPerformanceCounter ticks); the renderer adds when it
+// drew it and shows the capture-to-display time. Same layout in the renderer.
+static const GUID kIID_CgTiming = { 0x7e3a9c41, 0x2b6d, 0x4f0e, { 0x8c, 0x15, 0x93, 0xd2, 0xa6, 0xb4, 0xe7, 0x11 } };
+struct CgTiming { LONGLONG arrive, enqueue, deliver; };
+
+// The tunnel's display-management metadata as if LAV had decoded a single-layer 12-bit
+// stream: the pixels are already reshaped by the source, so the mapping is the identity
+// and only the IPT-PQ matrices and the levels matter. From ezcapture's dv_tunnel_lav.h
+// (GPL-3.0, Matt Khan), which mirrors what videoprocessor hands libplacebo.
+static void DvToLav(const dv_tunnel::metadata& md, MediaSideDataDOVIMetadata& out)
+{
+    memset(&out, 0, sizeof(out));
+    const uint8_t denom = 23;
+    auto& h = out.Header;
+    h.rpu_type = 2; h.rpu_format = 18; h.vdr_rpu_profile = 1; h.vdr_rpu_level = 0;
+    h.coef_data_type = 0; h.coef_log2_denom = denom; h.vdr_rpu_normalized_idc = 1;
+    h.bl_video_full_range_flag = md.fullRange() ? 1 : 0;
+    h.bl_bit_depth = 12; h.el_bit_depth = 12; h.vdr_bit_depth = 12; h.disable_residual_flag = 1;
+    for (auto& c : out.Mapping.curves) {
+        c.num_pivots = 2; c.pivots[0] = 0; c.pivots[1] = (1 << 12) - 1;
+        c.mapping_idc[0] = 0; c.poly_order[0] = 1;
+        c.poly_coef[0][0] = 0; c.poly_coef[0][1] = 1LL << denom; c.poly_coef[0][2] = 0;
+    }
+    out.Mapping.nlq_method_idc = 0xFF;
+    out.Mapping.num_x_partitions = 1; out.Mapping.num_y_partitions = 1;
+    auto& cm = out.ColorMetadata;
+    cm.dm_metadata_id = 0;
+    cm.scene_refresh_flag = md.sceneRefreshFlag;
+    for (int i = 0; i < 9; ++i) {
+        cm.ycc_to_rgb_matrix[i] = md.yccToRgb[i] / 8192.0;
+        cm.rgb_to_lms_matrix[i] = md.rgbToLms[i] / 16384.0;
+    }
+    for (int i = 0; i < 3; ++i) cm.ycc_to_rgb_offset[i] = md.yccToRgbOffset[i] / (double)(1U << 28);
+    cm.signal_eotf = md.signalEotf; cm.signal_eotf_param0 = md.signalEotfParam0;
+    cm.signal_eotf_param1 = md.signalEotfParam1; cm.signal_eotf_param2 = md.signalEotfParam2;
+    cm.signal_bit_depth = md.signalBitDepth; cm.signal_color_space = md.signalColorSpace;
+    cm.signal_chroma_format = md.signalChromaFormat; cm.signal_full_range_flag = md.signalFullRangeFlag;
+    cm.source_min_pq = md.sourceMinPq; cm.source_max_pq = md.sourceMaxPq; cm.source_diagonal = md.sourceDiagonal;
+    if (md.hasL1) {   // only Level 1 is mapped: the byte layout of the other levels is unverified
+        out.Extensions[0].level = 1;
+        out.Extensions[0].Level1.min_pq = md.l1MinPq;
+        out.Extensions[0].Level1.max_pq = md.l1MaxPq;
+        out.Extensions[0].Level1.avg_pq = md.l1AvgPq;
+    }
+}
 
 // 2026-09-20 — every COM status/metadata query made on the VideoInputFrameArrived
 // callback thread is "known to stall this driver" (the two blocks below say so,
@@ -82,23 +168,6 @@ EXTERN_C const GUID MEDIASUBTYPE_P210;
 // transfer to the correction pass; UpdateCorrectionShader builds the full
 // converter when the VP is absent), verified live with every dial moving.
 // DECKLINK_P210=0 reverts to P010 (4:2:0, hardware-VP path) with no rebuild.
-// ClipGuard Media Player 1.1.0: when each frame arrived from the card, was queued for the forwarder
-// and was handed to the renderer (QueryPerformanceCounter ticks); the renderer adds when it drew it
-// and shows the capture-to-display time. Same GUID and layout in the renderer.
-static const GUID kIID_CgTiming = { 0x7e3a9c41, 0x2b6d, 0x4f0e, { 0x8c, 0x15, 0x93, 0xd2, 0xa6, 0xb4, 0xe7, 0x11 } };
-struct CgTiming { LONGLONG arrive, enqueue, deliver; };
-
-// 1.1.0: Low latency (Video Processor). Each frame is stamped with the playback clock's time when
-// the card delivered it, plus two thirds of a frame, so the renderer shows it within a refresh
-// instead of on a schedule that started at the first frame. No frame is dropped.
-// CLIPGUARD_LOW_LATENCY=1 (set by the player), read for every frame.
-static bool LowLatencyOn()
-{
-    char b[4] = {};
-    const DWORD n = GetEnvironmentVariableA("CLIPGUARD_LOW_LATENCY", b, (DWORD)sizeof(b));
-    return n > 0 && n < sizeof(b) && b[0] == '1';
-}
-
 static bool UseP210()
 {
     static const bool on = []() {
@@ -178,6 +247,14 @@ struct CaptureState {
     HANDLE hdrSampleEvent = nullptr;   // auto-reset: callback → worker
     LONG   twelve = 0;                 // 1 while the 12-bit probe stream is the active capture
     LONG   twelveProbe = 0;            // one-shot per session: ask for a 12-bit capture, measure, revert
+    LONG   rgbProbe = -1;              // 2.121.0: HDMI capture formats the card supports (see DeckLinkSourceStats)
+    // 2.122.0: Dolby Vision tunnel
+    LONG   detRGB = 0;                 // the card detects an RGB 4:4:4 signal
+    LONG   capFmt = 0;                 // the pixel format the input is enabled with (BMDPixelFormat)
+    LONG   dvMode = -1;                // -1 off, 0 YUV capture, 1 RGB (no tunnel), 2 Dolby Vision, 3 locked, black
+    unsigned long long dvFrames = 0, dvRejected = 0, dvCrcFails = 0;
+    double dvMs = 0.0;                 // decode + unpack time per frame (smoothed)
+    LONG   rgbProbeMode = 0;           // the detected mode the probe last ran at
     LONG   modeApplied = 0;            // detected display mode has been applied once
     void* logCtx = nullptr;            // engine log sink (SetLogSink); OutputDebugStringA fallback
     DeckLinkSourceLogFn logFn = nullptr;
@@ -277,6 +354,36 @@ public:
     CDeckLinkCaptureCallback* m_cb = nullptr;   // set on the SDK; never deref after Set
     CaptureState* StatePtr() { return &m_st; }
     std::thread m_worker;
+    // 2.122.0: the Dolby Vision tunnel decoder; touched only on the SDK capture thread.
+    cg_dv::Tunnel m_dv;
+    MediaSideDataDOVIMetadata m_dvScratch{};
+    bool m_dvNoSideData = false;       // logged once: the renderer's samples carry no side data
+    // 2.126.1: Low latency -- the running graph's clock and start time (set in Run, cleared in
+    // Pause / Stop) and the last stamp given (callback only).
+    std::mutex m_clkMx;
+    IReferenceClock* m_runClock = nullptr;
+    REFERENCE_TIME m_runStart = 0;
+    REFERENCE_TIME m_llLastRt = 0;
+    bool m_llHaveLast = false;
+    LONGLONG m_llCatchAt = 0;             // 2.128.9: last catch-up drop (QPC), 0 none
+    unsigned long long m_llCatchUps = 0;  // 2.128.9: catch-up drops this session
+    int m_llLateRun = 0;                  // 2.128.11: frames in a row that waited over half a frame
+    void SetRunClock(IReferenceClock* c, REFERENCE_TIME t)
+    {
+        std::lock_guard<std::mutex> l(m_clkMx);
+        if (m_runClock) m_runClock->Release();
+        m_runClock = c;
+        if (c) c->AddRef();
+        m_runStart = t;
+    }
+    bool StreamNow(REFERENCE_TIME& rt)
+    {
+        std::lock_guard<std::mutex> l(m_clkMx);
+        REFERENCE_TIME now = 0;
+        if (!m_runClock || FAILED(m_runClock->GetTime(&now))) return false;
+        rt = now - m_runStart;
+        return true;
+    }
 
     HRESULT StartCaptureSession(const wchar_t* deviceName);
     void    StopDelivery();            // phase 1: halt at SDK, no join, no renderer wait
@@ -306,40 +413,36 @@ public:
     CaptureAudio m_audio;
     bool m_audioWanted = false;
     volatile LONG m_audioCh = 0;
-    // 1.1.0: Low latency -- the running graph's clock and start time (set in Run, cleared in
-    // Pause / Stop) and the last stamp given (callback only).
-    std::mutex m_clkMx;
-    IReferenceClock* m_runClock = nullptr;
-    REFERENCE_TIME m_runStart = 0;
-    REFERENCE_TIME m_llLastRt = 0;
-    bool m_llHaveLast = false;
-    LONGLONG m_llCatchAt = 0;             // 1.2.0: last catch-up drop (QPC), 0 none
-    unsigned long long m_llCatchUps = 0;  // 1.2.0: catch-up drops this session
-    int m_llLateRun = 0;                  // 1.2.0: frames in a row that waited over half a frame
-    void SetRunClock(IReferenceClock* c, REFERENCE_TIME t)
-    {
-        std::lock_guard<std::mutex> l(m_clkMx);
-        if (m_runClock) m_runClock->Release();
-        m_runClock = c;
-        if (c) c->AddRef();
-        m_runStart = t;
-    }
-    bool StreamNow(REFERENCE_TIME& rt)
-    {
-        std::lock_guard<std::mutex> l(m_clkMx);
-        REFERENCE_TIME now = 0;
-        if (!m_runClock || FAILED(m_runClock->GetTime(&now))) return false;
-        rt = now - m_runStart;
-        return true;
-    }
     void PushAudio(IDeckLinkAudioInputPacket* pkt, LONG fpsNum, LONG fpsDen) {
         const LONG ch = m_audioCh;
         if (!pkt || ch == 0) return;
         void* bytes = nullptr;
         if (FAILED(pkt->GetBytes(&bytes)) || !bytes) return;
         m_audio.SetFps(fpsNum, fpsDen);
-        m_audio.Push((const int32_t*)bytes, (long)pkt->GetSampleFrameCount(), (int)ch);
+        const long nf = (long)pkt->GetSampleFrameCount();
+        // 2.199.10: sound packets that don't follow on from the last (by the card's own 48 kHz packet times): sound lost
+        // (or repeated) on the way in, heard as a click or static; logged with the size (the first 40, then a count)
+        BMDTimeValue pt = 0;
+        if (SUCCEEDED(pkt->GetPacketTime(&pt, 48000))) {
+            if (m_apNext >= 0 && nf > 0) {
+                const long long d = (long long)pt - m_apNext;
+                if (d > 2 || d < -2) {
+                    ++m_apGaps;
+                    if (m_apGaps <= 40)
+                        StateLog(&m_st, "[CAPTURE AUDIO] card packet %s by %lld samples (%.1f ms; packet %ld samples) — %llu so far",
+                                 d > 0 ? "GAP: sound missing" : "OVERLAP: sound repeated", d > 0 ? d : -d, (d > 0 ? d : -d) / 48.0, nf, (unsigned long long)m_apGaps);
+                }
+            }
+            m_apNext = (long long)pt + nf;
+        }
+        if (nf <= 0) {
+            ++m_apEmpty;
+            if (m_apEmpty <= 20) StateLog(&m_st, "[CAPTURE AUDIO] card packet with no sound (%llu so far)", (unsigned long long)m_apEmpty);
+        }
+        m_audio.Push((const int32_t*)bytes, nf, (int)ch);
     }
+    long long m_apNext = -1;                 // 2.199.10: where the next packet should start (48 kHz samples)
+    unsigned long long m_apGaps = 0, m_apEmpty = 0;
 
 private:
     CaptureState m_st;
@@ -492,6 +595,15 @@ static void FillP010MediaType(CMediaType* pmt, const CaptureState& s)
                             : DXVA2_VideoTransferMatrix_BT709;
     ef.VideoPrimaries = (s.colorspace == 3) ? DXVA2_VideoPrimaries_BT2020
                        : DXVA2_VideoPrimaries_BT709;
+    {   // ClipGuard 2.128.0: a source that always sends BT.2020 SDR under a BT.709 label
+        char b2[4] = {};
+        const DWORD n2 = GetEnvironmentVariableA("CLIPGUARD_CAPTURE_SDR2020", b2, (DWORD)sizeof(b2));
+        if (n2 > 0 && n2 < sizeof(b2) && b2[0] == '1' && s.eotf != 2 && s.eotf != 3 && s.eotf != 4)
+        {
+            ef.VideoPrimaries = DXVA2_VideoPrimaries_BT2020;
+            ef.VideoTransferMatrix = (DXVA2_VideoTransferMatrix)4;   // MFVideoTransferMatrix_BT2020_10
+        }
+    }
     ef.VideoTransferFunction = (s.eotf == 2 || s.eotf == 4) ? DXVA2_VideoTransFunc_2084   // 4 = DV, PQ-coded
                              : (s.eotf == 3) ? DXVA2_VideoTransFunc_HLG
                              : DXVA2_VideoTransFunc_709;
@@ -650,6 +762,11 @@ void CDeckLinkOutputPin::GetStats(DeckLinkSourceStats& out)
     out.hdrMaxFALL          = hdrOk ? (float)m_st.hdrFall : 0.0f;
     out.hdrMasteringMaxNits = hdrOk ? (float)m_st.hdrMaxMLL : 0.0f;
     out.hdrMasteringMinNits = hdrOk ? (float)m_st.hdrMinMLL : 0.0f;
+    out.rgbProbe = m_st.rgbProbe;
+    out.dvMode = m_st.dvMode;
+    out.dvFrames = m_st.dvFrames;
+    out.dvRejected = m_st.dvRejected;
+    out.dvMs = (float)m_st.dvMs;
     m_st.Unlock();
 }
 
@@ -953,6 +1070,36 @@ void CDeckLinkOutputPin::WorkerLoop()
             StateLog(&m_st, "[DECKLINK][src] applied detected mode=%#x (pre-connect)", (unsigned)m_st.mode);
         }
 
+        // ClipGuard 2.121.0: which HDMI capture pixel formats the card supports, at
+        // 2160p23.98 and at the detected mode, with no input conversion. Asking
+        // DoesSupportVideoMode changes nothing on the card (no enable/stream), so it
+        // runs whenever the detected mode differs from the last one asked about.
+        // Answers whether a Dolby Vision RGB tunnel could reach us unconverted.
+        if (!m_st.quit && m_input && m_st.modeApplied && m_st.rgbProbeMode != (LONG)m_st.mode) {
+            m_st.rgbProbeMode = (LONG)m_st.mode;
+            const BMDDisplayMode curMode = (BMDDisplayMode)m_st.mode;
+            m_st.Unlock();
+            static const BMDPixelFormat fmts[5] = { bmdFormat10BitRGB, bmdFormat8BitARGB, bmdFormat8BitBGRA,
+                                                    bmdFormat12BitRGB, bmdFormat10BitYUV };
+            static const char* names[5] = { "10-bit RGB", "8-bit ARGB", "8-bit BGRA", "12-bit RGB", "10-bit YUV" };
+            LONG bits = 1 << 16;
+            for (int pass = 0; pass < 2; ++pass) {
+                const BMDDisplayMode m = pass == 0 ? bmdMode4K2160p2398 : curMode;
+                for (int i = 0; i < 5; ++i) {
+                    BOOL ok = FALSE;
+                    BMDDisplayMode actual = bmdModeUnknown;
+                    const HRESULT hq = m_input->DoesSupportVideoMode(bmdVideoConnectionHDMI, m, fmts[i],
+                        bmdNoVideoInputConversion, bmdSupportedVideoModeDefault, &actual, &ok);
+                    if (FAILED(hq)) bits |= 1 << 17;
+                    if (SUCCEEDED(hq) && ok) bits |= 1 << (i + pass * 8);
+                    StateLog(&m_st, "[RGBPROBE] HDMI mode=%#x %s: %s (hr=0x%08X)", (unsigned)m, names[i],
+                        SUCCEEDED(hq) ? (ok ? "SUPPORTED" : "not supported") : "query failed", (unsigned)hq);
+                }
+            }
+            m_st.Lock();
+            m_st.rgbProbe = bits;
+        }
+
         // 12-bit capture probe — ONE shot per session. Runs AFTER the mode apply
         // above so the request uses the REAL detected mode (the earlier probe
         // runs used the pre-detection default Hp50 → bogus 1080p50/black 12-bit
@@ -1069,7 +1216,10 @@ void CDeckLinkOutputPin::WorkerLoop()
                         // the media type PQ (2084) so a rebuild landing on this
                         // state still builds HDR, while the panel can still
                         // say "Dolby Vision" instead of collapsing to HDR10.
-                        else if (m_st.colorspace == 3) m_st.eotf = 4;
+                        // 2.128.4: not with such a source selected (CLIPGUARD_CAPTURE_SDR2020=1): it
+                        // sends BT.2020 SDR, now with the BT.2020 flag set, and this rule made
+                        // that Dolby Vision (PQ). A Dolby Vision native colour space still is.
+                        else if (m_st.colorspace == 3 && !CaptureSdr2020On()) m_st.eotf = 4;
                         // Everything else IS SDR, and this has to be stated rather
                         // than left to inheritance. Without this branch eotf kept
                         // whatever the PREVIOUS title set, so a later SDR signal
@@ -1137,8 +1287,18 @@ void CDeckLinkOutputPin::WorkerLoop()
             // while already enabled.
             if (!midStreamModeDiff && modeDiff && m_st.enabled) { m_input->DisableVideoInput(); m_st.enabled = 0; }
             if (!midStreamModeDiff && !m_st.enabled) {
+                // 2.122.0: with the Dolby Vision tunnel on, an RGB signal is captured as 10-bit
+                // RGB. The worker may read the card status (never the SDK callback).
+                if (DvTunnelOn() && UseP210()) {
+                    CComPtr<IDeckLinkStatus> dst;
+                    LONGLONG fl = 0;
+                    if (SUCCEEDED(m_input->QueryInterface(IID_IDeckLinkStatus, (void**)&dst)) && dst
+                        && SUCCEEDED(dst->GetInt(bmdDeckLinkStatusDetectedVideoInputFormatFlags, &fl)))
+                        m_st.detRGB = (fl & bmdDetectedVideoInputRGB444) ? 1 : 0;
+                }
+                const BMDPixelFormat enFmt = (DvTunnelOn() && UseP210() && m_st.detRGB) ? bmdFormat10BitRGB : bmdFormat10BitYUV;
                 const HRESULT hrE = m_input->EnableVideoInput(m_st.mode,
-                    bmdFormat10BitYUV, bmdVideoInputEnableFormatDetection);
+                    enFmt, bmdVideoInputEnableFormatDetection);
                 if (FAILED(hrE)) {
                     // Card busy / signal mid-renegotiation. Do NOT give up: arm
                     // the 500 ms retry so the capture converges to the monitor's
@@ -1150,9 +1310,11 @@ void CDeckLinkOutputPin::WorkerLoop()
                     m_input->DisableVideoInput(); m_st.enabled = 0;
                 } else {
                     m_st.enableRetry = 0;
-                    StateLog(&m_st, "[DECKLINK][src] EnableVideoInput OK mode=%#x fmt=v210 det=on",
-                        (unsigned)m_st.mode);
+                    StateLog(&m_st, "[DECKLINK][src] EnableVideoInput OK mode=%#x fmt=%s det=on",
+                        (unsigned)m_st.mode, enFmt == bmdFormat10BitRGB ? "r210 (Dolby Vision tunnel)" : "v210");
                     m_st.enabled = 1;
+                    m_st.capFmt = (LONG)enFmt;
+                    m_st.dvMode = DvTunnelOn() ? (enFmt == bmdFormat10BitRGB ? 1 : 0) : -1;
                 }
                 if (!m_st.enabled) {
                     // Park briefly: the 500 ms wait at the top of the loop wakes
@@ -1178,6 +1340,37 @@ void CDeckLinkOutputPin::WorkerLoop()
                 StateLog(&m_st, "[DECKLINK][src] StartStreams hr=0x%08X (mode=%#x)", (unsigned)hrS,
                     (unsigned)m_st.mode);
                 if (modeDiff) SetEvent(m_st.firstDataEvent);   // a restart is itself a format cue
+            }
+        }
+        // 2.122.0: the signal went RGB <-> YUV with the Dolby Vision tunnel on: re-enable the
+        // input in the other pixel format. Same mode and the same P210 output, so the
+        // renderer's media type is untouched. The SDK calls wait for an in-flight callback,
+        // which takes this lock, so they run with it released (as in 2.72.0).
+        if (!m_st.quit && m_st.enabled && m_st.started && m_st.capFmt != 0) {
+            const BMDPixelFormat want = (DvTunnelOn() && UseP210() && m_st.detRGB) ? bmdFormat10BitRGB : bmdFormat10BitYUV;
+            if ((LONG)want != m_st.capFmt) {
+                const BMDDisplayMode swMode = (BMDDisplayMode)m_st.mode;
+                m_st.started = 0;
+                m_st.Unlock();
+                m_input->StopStreams();
+                m_input->DisableVideoInput();
+                m_dv.reset();   // streams stopped: no callback is using the decoder now
+                HRESULT hrE = m_input->EnableVideoInput(swMode, want, bmdVideoInputEnableFormatDetection);
+                BMDPixelFormat got = want;
+                if (FAILED(hrE) && want == bmdFormat10BitRGB) {   // the card refused RGB: stay on YUV
+                    got = bmdFormat10BitYUV;
+                    hrE = m_input->EnableVideoInput(swMode, got, bmdVideoInputEnableFormatDetection);
+                }
+                const HRESULT hrS = SUCCEEDED(hrE) ? m_input->StartStreams() : E_FAIL;
+                m_st.Lock();
+                m_st.enabled = SUCCEEDED(hrE) ? 1 : 0;
+                m_st.started = (hrS == S_OK);
+                m_st.capFmt = SUCCEEDED(hrE) ? (LONG)got : 0;
+                if (!m_st.enabled) m_st.enableRetry = 1;
+                m_st.dvMode = DvTunnelOn() ? (got == bmdFormat10BitRGB ? 1 : 0) : -1;
+                StateLog(&m_st, "[DVTUNNEL] input switched to %s (enable hr=0x%08X start hr=0x%08X)%s",
+                    got == bmdFormat10BitRGB ? "r210" : "v210", (unsigned)hrE, (unsigned)hrS,
+                    got != want ? " -- the card refused 10-bit RGB" : "");
             }
         }
         m_st.Unlock();
@@ -1237,23 +1430,26 @@ void CDeckLinkOutputPin::ForwardLoop()
         if (s) {
             bool drop = false;
             if (active) {
-                // 1.1.0: stamp the hand-off to the renderer
+                // 2.125.0: stamp the hand-off to the renderer
                 CComQIPtr<IMediaSideData> sdT(s);
                 const BYTE* tp = nullptr; size_t tn = 0;
                 if (sdT && SUCCEEDED(sdT->GetSideData(kIID_CgTiming, &tp, &tn)) && tp && tn == sizeof(CgTiming)) {
                     CgTiming t; memcpy(&t, tp, sizeof(t));
                     LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); t.deliver = q.QuadPart;
                     sdT->SetSideData(kIID_CgTiming, (const BYTE*)&t, sizeof(t));
-                    // 1.2.0: Low latency catch-up. A frame that waited here more than half a frame
-                    // means the renderer is a whole frame behind, and that could hold for good. When
-                    // every frame has waited that long for a second in a row, this one frame is
-                    // dropped so it catches up; at most once every 3 s.
+                    // 2.128.9: Low latency. A frame that waited here more than half a frame means
+                    // the renderer is a whole frame behind; that state held for good (88 ms instead
+                    // of 51, and a frame lost about every 4 s). Drop this one frame so it catches
+                    // up; at most once every 3 s.
                     if (LowLatencyOn() && f.QuadPart > 0 && t.enqueue > 0) {
                         m_st.Lock();
                         const LONG fn = m_st.fpsNum, fd = m_st.fpsDen;
                         m_st.Unlock();
                         const double frameS = (fn > 0 && fd > 0) ? (double)fd / (double)fn : 0.04;
                         const double waitedS = (double)(q.QuadPart - t.enqueue) / (double)f.QuadPart;
+                        // 2.128.11: only when it has held for a second (every frame for 24 frames in
+                        // a row), not for one late frame: one at 21.8 ms (just over half a frame)
+                        // dropped a frame for nothing, and so did start-up and F11.
                         const int kHold = (int)(1.0 / frameS + 0.5);
                         if (waitedS > frameS * 0.5) ++m_llLateRun; else m_llLateRun = 0;
                         if (m_llLateRun >= kHold && (m_llCatchAt == 0 || q.QuadPart - m_llCatchAt > 3 * f.QuadPart)) {
@@ -1342,6 +1538,9 @@ STDMETHODIMP CDeckLinkCaptureCallback::VideoInputFormatChanged(
         StateLog(m_st, "[DECKLINK][src] colorspaceChanged event — EOTF left to the worker's status read (eotf=%d)",
             m_st->eotf);
     }
+    // 2.122.0: an RGB 4:4:4 signal (the Dolby Vision tunnel is RGB); the worker switches the
+    // input to 10-bit RGB when the tunnel is on.
+    m_st->detRGB = (detectedSignalFlags & bmdDetectedVideoInputRGB444) ? 1 : 0;
     m_st->formatOutstanding = 1;
     m_st->Unlock();
     StateLog(m_st, "[DECKLINK][src] VideoInputFormatChanged mode=%#x %lux%lu @ %.3f fps (%lu/%lu) flags=%#x",
@@ -1372,8 +1571,8 @@ STDMETHODIMP CDeckLinkCaptureCallback::VideoInputFrameArrived(
     if (audioPacket && m_pin->m_audioCh)
         m_pin->PushAudio(audioPacket, m_st->fpsNum, m_st->fpsDen);   // copy only (CaptureAudio.h)
     if (!videoFrame) return S_OK;
-    LARGE_INTEGER cgArrive; QueryPerformanceCounter(&cgArrive);   // 1.1.0: the frame is here
-    REFERENCE_TIME llNow = 0;                                      // 1.1.0: the playback clock now
+    LARGE_INTEGER cgArrive; QueryPerformanceCounter(&cgArrive);   // 2.125.0: the frame is here
+    REFERENCE_TIME llNow = 0;                                      // 2.126.1: the playback clock now
     const bool llRetime = LowLatencyOn() && m_pin->StreamNow(llNow);
 
     const LONG realW = (LONG)videoFrame->GetWidth();
@@ -1631,6 +1830,7 @@ STDMETHODIMP CDeckLinkCaptureCallback::VideoInputFrameArrived(
     if (!deliver) return S_OK;
 
     IMediaSample* pSample = nullptr;
+    bool llDvFrame = false;    // 2.128.3: this frame came through the Dolby Vision tunnel
     HRESULT hr = m_pin->AcquireSample(&pSample);
     if (SUCCEEDED(hr) && pSample) {
         BYTE* dst = nullptr;
@@ -1646,11 +1846,52 @@ STDMETHODIMP CDeckLinkCaptureCallback::VideoInputFrameArrived(
                 // without overrunning.
                 if (m_st->delivered < 3)
                     StateLog(m_st,
-                        "[DECKLINK][src] convert v210->%s: dst=%p src=%p stride=%d %dx%d need=%d sampleBytes=%d",
-                        UseP210() ? "P210" : "P010",
+                        "[DECKLINK][src] convert %s->%s: dst=%p src=%p stride=%d %dx%d need=%d sampleBytes=%d",
+                        videoFrame->GetPixelFormat() == bmdFormat10BitRGB ? "r210" : "v210", UseP210() ? "P210" : "P010",
                         dst, src, stride, realW, realH, OutSize(realW, realH), sampleBytes);
-                if (UseP210()) V210ToP210((const BYTE*)src, stride, dst, sampleBytes, realW, realH);
-                else           V210ToP010((const BYTE*)src, stride, dst, sampleBytes, realW, realH);
+                if (videoFrame->GetPixelFormat() == bmdFormat10BitRGB) {
+                    // 2.122.0: the Dolby Vision tunnel path (r210 in, P210 out)
+                    LARGE_INTEGER q0, q1, qf;
+                    QueryPerformanceCounter(&q0);
+                    const cg_dv::FrameKind kind = m_pin->m_dv.Process((const uint8_t*)src, stride, dst,
+                        (size_t)(sampleBytes > 0 ? sampleBytes : 0), (uint32_t)realW, (uint32_t)realH);
+                    QueryPerformanceCounter(&q1); QueryPerformanceFrequency(&qf);
+                    llDvFrame = kind == cg_dv::FrameKind::DolbyVision;
+                    const double ms = qf.QuadPart ? (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart : 0.0;
+                    if (kind != cg_dv::FrameKind::Rgb) {
+                        CComQIPtr<IMediaSideData> sd(pSample);
+                        if (sd) {
+                            if (kind == cg_dv::FrameKind::DolbyVision) {
+                                DvToLav(m_pin->m_dv.dec.active(), m_pin->m_dvScratch);
+                                sd->SetSideData(kIID_DoviV2, (const BYTE*)&m_pin->m_dvScratch, sizeof(MediaSideDataDOVIMetadata));
+                                sd->SetSideData(kIID_DoviOld, (const BYTE*)&m_pin->m_dvScratch, offsetof(MediaSideDataDOVIMetadata, Extensions));
+                            }
+                            const DWORD mark = kind == cg_dv::FrameKind::DolbyVision ? 1 : 2;
+                            sd->SetSideData(kIID_CgDvTunnel, (const BYTE*)&mark, sizeof(mark));
+                        } else if (!m_pin->m_dvNoSideData) {
+                            m_pin->m_dvNoSideData = true;
+                            StateLog(m_st, "[DVTUNNEL] the renderer's samples take no side data -- Dolby Vision metadata cannot be passed");
+                        }
+                    }
+                    const auto& ds = m_pin->m_dv.dec.stats();
+                    m_st->Lock();
+                    const LONG prevMode = m_st->dvMode;
+                    m_st->dvMode = kind == cg_dv::FrameKind::DolbyVision ? 2 : (kind == cg_dv::FrameKind::Black ? 3 : 1);
+                    m_st->dvFrames = ds.frames; m_st->dvRejected = ds.rejectedFrames; m_st->dvCrcFails = ds.crcFailedCopies;
+                    m_st->dvMs = m_st->dvMs <= 0.0 ? ms : m_st->dvMs * 0.95 + ms * 0.05;
+                    const LONG nowMode = m_st->dvMode;
+                    const double avgMs = m_st->dvMs;
+                    m_st->Unlock();
+                    if (nowMode != prevMode || (ds.frames % 240) == 1)
+                        StateLog(m_st, "[DVTUNNEL] %s  layout=%s frames=%llu rejected=%llu crcFails=%llu recovered=%llu md=%zu B in %zu packets  %.1f ms/frame",
+                            nowMode == 2 ? "Dolby Vision" : (nowMode == 3 ? "locked, black (no usable metadata)" : "RGB, no tunnel"),
+                            dv_tunnel::to_string(m_pin->m_dv.dec.layout()),
+                            (unsigned long long)ds.frames, (unsigned long long)ds.rejectedFrames,
+                            (unsigned long long)ds.crcFailedCopies, (unsigned long long)ds.recoveredPackets,
+                            ds.lastMetadataLength, ds.lastPacketCount, avgMs);
+                }
+                else if (UseP210()) V210ToP210((const BYTE*)src, stride, dst, sampleBytes, realW, realH);
+                else                V210ToP010((const BYTE*)src, stride, dst, sampleBytes, realW, realH);
             } else {
                 StateLog(m_st, "[DECKLINK][src] GetBytes returned NULL src");
             }
@@ -1661,9 +1902,12 @@ STDMETHODIMP CDeckLinkCaptureCallback::VideoInputFrameArrived(
         REFERENCE_TIME rtStart = rtRelUs * 10;             // µs -> 100 ns (graph-relative)
         const REFERENCE_TIME frameDur = (10000000LL * fpsDen) / fpsNum;
         if (llRetime) {
-            // 1.1.0: Low latency -- due two thirds of a frame after it arrived, never before the
-            // last frame's time.
-            rtStart = llNow + frameDur * 2 / 3;
+            // 2.126.1: Low latency -- due two thirds of a frame after it arrived, never before
+            // the last frame's time. 2.128.3: a Dolby Vision tunnel frame gets one full frame
+            // (its decode takes about 15 ms; two thirds missed refreshes every few seconds).
+            // 2.128.8: back to one frame (2.128.7's one and a half added about 21 ms); the
+            // Dolby Vision conversion now runs on 4 cores instead.
+            rtStart = llNow + (llDvFrame ? frameDur : frameDur * 2 / 3);
             if (m_pin->m_llHaveLast && rtStart <= m_pin->m_llLastRt) rtStart = m_pin->m_llLastRt + 1;
             m_pin->m_llLastRt = rtStart; m_pin->m_llHaveLast = true;
         } else {
@@ -1678,7 +1922,7 @@ STDMETHODIMP CDeckLinkCaptureCallback::VideoInputFrameArrived(
             StateLog(m_st, "[DECKLINK][src] FIRST FRAME DELIVERED (rtStart=%lld us)",
                 (long long)refTime);
         m_st->Unlock();
-        {   // 1.1.0: arrival and queueing times, for the renderer's latency readout
+        {   // 2.125.0: arrival and queueing times, for the renderer's latency readout
             CComQIPtr<IMediaSideData> sdT(pSample);
             if (sdT) {
                 CgTiming t{}; t.arrive = cgArrive.QuadPart;
@@ -1709,13 +1953,13 @@ public:
     }
     ~CDeckLinkSource() {
         if (m_pPin) {
-            m_pPin->SetRunClock(nullptr, 0);   // 1.1.0
+            m_pPin->SetRunClock(nullptr, 0);   // 2.126.1
             m_pPin->StopCaptureSession();
             delete m_pPin;
         }
     }
 
-    // 1.1.0: Low latency needs the running graph's clock and start time.
+    // 2.126.1: Low latency needs the running graph's clock and start time.
     STDMETHODIMP Run(REFERENCE_TIME tStart) override
     {
         const HRESULT hr = CBaseFilter::Run(tStart);
